@@ -71,3 +71,6 @@ build-harness/
 
 # CMake build trees other than build/ (review, universal, ui gates). Never committed.
 build-*/
+
+# clangd index and other editor caches (generated)
+.cache/
