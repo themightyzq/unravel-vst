@@ -238,6 +238,8 @@ This release is the conceptual completion of the plugin's brief: replicating the
 
 ## [1.2.0] - 2026-05-28
 
+v1.2.0 was never tagged on GitHub: there is no commit to anchor a tag to (in git history the CMake project version goes from 1.0.0 straight to 1.3.0).
+
 ### Added
 
 - **Audio Unit (AU) support on macOS.** The plugin now ships as an AU `.component` alongside VST3, so Logic Pro (and other AU-only hosts) can load it.

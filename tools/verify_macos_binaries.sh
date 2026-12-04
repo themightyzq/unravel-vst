@@ -2,7 +2,7 @@
 # Verify the built macOS plugin binaries: every one must be a fat arm64 + x86_64 Mach-O and
 # declare a minimum macOS of exactly 11.0 on BOTH slices.
 #
-#   Scripts/verify_macos_binaries.sh [BUILD_DIR]      (BUILD_DIR defaults to ./build)
+#   tools/verify_macos_binaries.sh [BUILD_DIR]      (BUILD_DIR defaults to ./build)
 #
 # Checked: the VST3, AU and Standalone executables. The Standalone path is overridden via
 # RUNTIME_OUTPUT_DIRECTORY in CMakeLists.txt, so it lands under BUILD_DIR/bin/Standalone.

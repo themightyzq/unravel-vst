@@ -1,0 +1,451 @@
+#!/bin/bash
+# ZQ SFX Release kit: version gate, release-zip maker and release-zip checker, driven by one
+# data file (release.conf). Master copy lives in the JUCE workspace (tools/release-kit/); every
+# Product carries a byte-identical copy, and tools/release-kit-check.sh fails on any difference,
+# so edit the master only. Why: docs/adr/0002-release-kit-shared-as-identical-copies.md.
+# Spec: docs/superpowers/specs/2026-12-01-release-kit.md. Quick guide: README.md beside this file.
+#
+#   zq-release version-gate [--conf <release.conf>]
+#   zq-release make-zips    [--conf <release.conf>] <source-dir> <out-dir>
+#   zq-release verify-zip   [--conf <release.conf>] <zip>...
+#
+# Exit 0 = all clear, 1 = a check failed, 2 = usage error or a conf that cannot be trusted.
+# Bash 3.2 (macOS /bin/bash): no associative arrays, no mapfile. The conf is read as data and is
+# never sourced or evaluated. Paths and file names may hold spaces.
+
+KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TAB="$(printf '\t')"
+CR="$(printf '\r')"
+LABEL="zq-release"
+CONF=""
+ROOT=""
+TMPS=()
+SRCDIR=""
+
+cleanup() { local d; for d in "${TMPS[@]}"; do rm -rf "$d"; done; }
+trap cleanup EXIT
+
+usage() {
+  cat >&2 <<'EOF'
+usage: zq-release version-gate [--conf <release.conf>]
+       zq-release make-zips    [--conf <release.conf>] <source-dir> <out-dir>
+       zq-release verify-zip   [--conf <release.conf>] <zip>...
+EOF
+  exit 2
+}
+
+# A conf the kit cannot read exactly is never "fine": exit 2 so a typo cannot pass a release.
+conf_err() { echo "$LABEL: conf error in $CONF: $*" >&2; exit 2; }
+
+mktmp() { local d; d="$(mktemp -d "${TMPDIR:-/tmp}/zqrel.XXXXXX")" || exit 2; TMPS[${#TMPS[@]}]="$d"; REPLY="$d"; }
+
+# trim <text> -> $REPLY
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  REPLY="$s"
+}
+
+# A path from the conf must stay inside the folder it is relative to.
+safe_rel() {
+  case "$2" in
+    ""|.|./|/*|..|../*|*/../*|*/..) conf_err "line $1: path \"$2\" must be relative and stay inside its folder" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- conf parsing
+C_CMAKE=""; C_PROJECT=""; C_CHANGELOG="bracket"; C_CHLOG_FILE="CHANGELOG.md"; C_CHLOG_OPT="no"
+C_README="README.md"; C_VPREFIX="no"; C_CTEST=""
+ZIPS=(); ZWRAP=(); PUT_Z=(); PUT_S=(); PUT_D=(); LIC_S=(); LIC_D=()
+NEEDS_VERSION=0
+
+parse_conf() {
+  [ -f "$CONF" ] && [ -r "$CONF" ] || { echo "$LABEL: cannot read $CONF" >&2; exit 2; }
+  local line n=0 seen=" " key val src dst zi=-1
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="${line%"$CR"}"
+    trim "$line"; line="$REPLY"
+    case "$line" in ""|"#"*) continue ;; esac
+    # A trailing comment starts at a space or tab followed by #.
+    line="${line%%[ "$TAB"]\#*}"
+    trim "$line"; line="$REPLY"
+    case "$line" in
+      *" = "*) key="${line%% = *}"; val="${line#* = }" ;;
+      *" =") conf_err "line $n: \"$line\" has no value" ;;
+      *) conf_err "line $n: expected \"key = value\", got \"$line\"" ;;
+    esac
+    trim "$key"; key="$REPLY"; trim "$val"; val="$REPLY"
+    [ -n "$val" ] || conf_err "line $n: \"$key\" has no value"
+    case "$val" in *"{version}"*) NEEDS_VERSION=1 ;; esac
+    case "$key" in
+      cmake|project|changelog|changelog_file|changelog_optional|readme|readme_v_prefix|ctest_args)
+        case "$seen" in *" $key "*) conf_err "line $n: \"$key\" is given twice" ;; esac
+        seen="$seen$key " ;;
+    esac
+    case "$key" in
+      cmake) safe_rel "$n" "$val"; C_CMAKE="$val" ;;
+      project) C_PROJECT="$val" ;;
+      changelog)
+        case "$val" in bracket|dated) C_CHANGELOG="$val" ;; *) conf_err "line $n: changelog must be bracket or dated" ;; esac ;;
+      changelog_file) safe_rel "$n" "$val"; C_CHLOG_FILE="$val" ;;
+      changelog_optional)
+        case "$val" in yes|no) C_CHLOG_OPT="$val" ;; *) conf_err "line $n: changelog_optional must be yes or no" ;; esac ;;
+      # The README may live above the root (HyperPrism: ../README.md), so only absolute paths are refused.
+      readme) case "$val" in /*) conf_err "line $n: readme must be a relative path" ;; esac; C_README="$val" ;;
+      readme_v_prefix)
+        case "$val" in yes|no) C_VPREFIX="$val" ;; *) conf_err "line $n: readme_v_prefix must be yes or no" ;; esac ;;
+      ctest_args) C_CTEST="$val" ;; # read by juce-check.sh, not here
+      licence)
+        case "$val" in *" ->") conf_err "line $n: licence has no path after ->" ;; esac
+        case "$val" in
+          *" -> "*) src="${val%% -> *}"; dst="${val#* -> }" ;;
+          *) src="$val"; dst="${val##*/}" ;;
+        esac
+        trim "$src"; src="${REPLY%/}"; trim "$dst"; dst="${REPLY%/}"
+        safe_rel "$n" "$src"; safe_rel "$n" "$dst"
+        LIC_S[${#LIC_S[@]}]="$src"; LIC_D[${#LIC_D[@]}]="$dst" ;;
+      zip)
+        case "$val" in */*) conf_err "line $n: a zip name has no folders" ;; esac
+        local k2
+        for ((k2 = 0; k2 < ${#ZIPS[@]}; k2++)); do
+          [ "${ZIPS[$k2]}" != "$val" ] || conf_err "line $n: zip \"$val\" is listed twice"
+        done
+        zi=$((zi + 1)); ZIPS[$zi]="$val"; ZWRAP[$zi]="" ;;
+      put)
+        [ "$zi" -ge 0 ] || conf_err "line $n: \"put\" before any \"zip\" line"
+        case "$val" in *" ->") conf_err "line $n: put has no path after ->" ;; esac
+        case "$val" in
+          *" -> "*) src="${val%% -> *}"; dst="${val#* -> }" ;;
+          *) conf_err "line $n: put needs \"<source> -> <path in zip>\"" ;;
+        esac
+        trim "$src"; src="${REPLY%/}"; trim "$dst"; dst="${REPLY%/}"
+        safe_rel "$n" "$src"; safe_rel "$n" "$dst"
+        PUT_Z[${#PUT_Z[@]}]="$zi"; PUT_S[${#PUT_S[@]}]="$src"; PUT_D[${#PUT_D[@]}]="$dst" ;;
+      wrap)
+        [ "$zi" -ge 0 ] || conf_err "line $n: \"wrap\" before any \"zip\" line"
+        [ -z "${ZWRAP[$zi]}" ] || conf_err "line $n: this zip already has a wrap"
+        safe_rel "$n" "$val"; case "$val" in */*) conf_err "line $n: wrap is one folder name" ;; esac
+        ZWRAP[$zi]="$val" ;;
+      *) conf_err "line $n: unknown key \"$key\"" ;;
+    esac
+  done < "$CONF"
+
+  ROOT="$(cd "$(dirname "$CONF")/.." && pwd)"
+  if [ "$NEEDS_VERSION" = 1 ] && { [ -z "$C_CMAKE" ] || [ -z "$C_PROJECT" ]; }; then
+    conf_err "{version} is used but cmake and project are not set"
+  fi
+  local i j has
+  for ((i = 0; i < ${#ZIPS[@]}; i++)); do
+    has=0
+    for ((j = 0; j < ${#PUT_Z[@]}; j++)); do [ "${PUT_Z[$j]}" = "$i" ] && has=1; done
+    [ "$has" = 1 ] || conf_err "zip \"${ZIPS[$i]}\" has no put line"
+  done
+}
+
+# Zip commands need a licence line (every zip carries LICENSE) and at least one zip block.
+require_zip_conf() {
+  [ "${#LIC_S[@]}" -gt 0 ] || conf_err "no licence line: every release zip carries LICENSE"
+  [ "${#ZIPS[@]}" -gt 0 ] || conf_err "no zip line"
+}
+
+# ---------------------------------------------------------------- version
+VERSION=""
+# The first VERSION after project(<name> ..., which may span lines.
+read_version() {
+  local f="$ROOT/$C_CMAKE"
+  [ -f "$f" ] || { echo "$LABEL: $C_CMAKE not found"; return 1; }
+  VERSION="$(awk -v name="$C_PROJECT" '
+    { line = $0; sub(/#.*/, "", line) }
+    !p {
+      s = line
+      if (!sub(/^[ \t]*[Pp][Rr][Oo][Jj][Ee][Cc][Tt][ \t]*\([ \t]*/, "", s)) next
+      if (substr(s, 1, length(name)) != name) next
+      c = substr(s, length(name) + 1, 1)
+      if (c != "" && c != " " && c != "\t" && c != ")") next
+      p = 1; line = s
+    }
+    p {
+      n = split(line, t, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (t[i] == "VERSION" && i < n) {
+          v = t[i + 1]; sub(/\).*/, "", v)
+          if (v ~ /^[0-9]+(\.[0-9]+)*$/) print v
+          exit
+        }
+        if (t[i] ~ /\)/) exit
+      }
+    }' "$f")"
+  [ -n "$VERSION" ] || { echo "$LABEL: no project($C_PROJECT ... VERSION x.y.z) in $C_CMAKE"; return 1; }
+  return 0
+}
+
+# expand <text> -> $REPLY with {version} filled in
+expand() { REPLY="${1//\{version\}/$VERSION}"; }
+
+# highest_heading <file> <bracket|dated>: the highest version among all release headings (compared
+# part by part as numbers, so 0.10.0 beats 0.9.0), or nothing. Order in the file does not matter.
+newest_heading() {
+  [ -f "$1" ] || return 0
+  awk -v style="$2" '
+    function higher(a, b,   x, y, n, m, i) {
+      n = split(a, x, "."); m = split(b, y, ".")
+      for (i = 1; i <= (n > m ? n : m); i++) {
+        if ((x[i] + 0) != (y[i] + 0)) return (x[i] + 0) > (y[i] + 0)
+      }
+      return 0
+    }
+    /^## / {
+      v = ""
+      if (style == "bracket") {
+        if ($0 ~ /^## \[/) { v = $0; sub(/^## \[/, "", v); sub(/\].*/, "", v) }
+      } else if (match($0, / - v[0-9]+(\.[0-9]+)*:/)) {
+        v = substr($0, RSTART + 4, RLENGTH - 5)
+      }
+      if (v !~ /^[0-9]+(\.[0-9]+)*$/) next
+      if (best == "" || higher(v, best)) best = v
+    }
+    END { if (best != "") print best }' "$1"
+}
+
+cmd_version_gate() {
+  LABEL="version gate"
+  [ $# -eq 0 ] || usage
+  [ -n "$C_CMAKE" ] && [ -n "$C_PROJECT" ] || conf_err "version-gate needs cmake and project"
+  local fail=0
+  bad() { echo "version gate: $1"; fail=1; }
+  if ! read_version >/dev/null; then
+    if [ ! -f "$ROOT/$C_CMAKE" ]; then echo "version gate: $C_CMAKE not found"
+    else echo "version gate: no project($C_PROJECT ... VERSION x.y.z) in $C_CMAKE"; fi
+    exit 1
+  fi
+  local v="$VERSION" ve
+  ve="$(printf '%s' "$v" | sed 's/\./\\./g')"
+  local note=""
+
+  local chlog="$ROOT/$C_CHLOG_FILE"
+  if [ ! -f "$chlog" ] && [ "$C_CHLOG_OPT" = yes ]; then
+    note=" ($C_CHLOG_FILE absent, skipped)"
+  else
+    # The CMake version must be the highest release version in the CHANGELOG (headings in any order;
+    # [Unreleased] and non-version headings are skipped), not merely appear below a newer release.
+    local newest
+    newest="$(newest_heading "$chlog" "$C_CHANGELOG")"
+    if [ -z "$newest" ]; then
+      if [ "$C_CHANGELOG" = bracket ]; then bad "$C_CHLOG_FILE has no \"## [$v]\" heading"
+      else bad "$C_CHLOG_FILE has no \"## <date> - v$v: ...\" heading"; fi
+    elif [ "$newest" != "$v" ]; then
+      bad "$C_CHLOG_FILE highest heading is $newest, not $v"
+    fi
+  fi
+
+  # Whole version only: 0.5.0 must not be satisfied by 0.5.01, 10.5.0 or 0.5.0.1, and a letter in
+  # front ("v0.5.0") only counts when the conf says so (readme_v_prefix = yes).
+  local lead='(^|[^0-9.A-Za-z])' tail='([^0-9.]|\.([^0-9]|$)|$)'
+  [ "$C_VPREFIX" = yes ] && lead="${lead}v?"
+  grep -qE "$lead$ve$tail" "$ROOT/$C_README" 2>/dev/null || bad "$C_README never mentions $v"
+
+  [ "$fail" -eq 0 ] || exit 1
+  echo "version gate: $v agrees in $C_CMAKE, $C_CHLOG_FILE and $C_README$note"
+}
+
+# ---------------------------------------------------------------- zips
+need_ditto() {
+  command -v ditto >/dev/null 2>&1 || { echo "$LABEL: needs ditto (macOS)" >&2; exit 2; }
+}
+
+# verify_one <zip>: prints its own lines, returns 0 clear / 1 not clear.
+verify_one() {
+  local zip="$1" name zi=-1 i j problems=0
+  name="$(basename "$zip")"
+  p() { echo "verify-zip: $name: $1"; problems=$((problems + 1)); }
+  if [ ! -f "$zip" ]; then p "no such file"; return 1; fi
+  for ((i = 0; i < ${#ZIPS[@]}; i++)); do
+    expand "${ZIPS[$i]}"
+    if [ "$REPLY" = "$name" ]; then zi=$i; break; fi
+  done
+  if [ "$zi" -lt 0 ]; then p "no zip block in release.conf has this name"; return 1; fi
+
+  mktmp; local tmp="$REPLY"
+  if ! ditto -x -k "$zip" "$tmp" >/dev/null 2>&1; then p "does not open as a zip"; return 1; fi
+  local base="$tmp" wrap=""
+  if [ -n "${ZWRAP[$zi]}" ]; then expand "${ZWRAP[$zi]}"; wrap="$REPLY"; base="$tmp/$wrap"; fi
+
+  local d s
+  for ((j = 0; j < ${#PUT_Z[@]}; j++)); do
+    [ "${PUT_Z[$j]}" = "$zi" ] || continue
+    expand "${PUT_D[$j]}"; d="$REPLY"
+    if [ ! -e "$base/$d" ]; then p "missing ${wrap:+$wrap/}$d"; continue; fi
+    # What kind of thing it must be: a folder when the source is a folder (when the source folder
+    # is known: make-zips, or verify-zip --source-dir), else judged by the name.
+    local want=""
+    if [ -n "$SRCDIR" ]; then
+      expand "${PUT_S[$j]}"
+      if [ -d "$SRCDIR/$REPLY" ]; then want=d; elif [ -f "$SRCDIR/$REPLY" ]; then want=f; fi
+    fi
+    case "$d" in *.vst3|*.component|*.app) want=d ;; esac
+    if [ "$want" = d ] && [ ! -d "$base/$d" ]; then p "${wrap:+$wrap/}$d is not a folder"; continue; fi
+    if [ "$want" = f ] && [ ! -f "$base/$d" ]; then p "${wrap:+$wrap/}$d is not a file"; continue; fi
+    # A bundle must hold a program of its own: another bundle's program does not count.
+    case "$d" in
+      *.vst3|*.component|*.app)
+        local own=0
+        while IFS= read -r -d '' f; do [ -x "$f" ] && own=$((own + 1)); done \
+          < <(find "$base/$d/Contents/MacOS" -type f ! -name '._*' -print0 2>/dev/null)
+        [ "$own" -gt 0 ] || p "no executable program inside ${wrap:+$wrap/}$d (Contents/MacOS/...)" ;;
+    esac
+  done
+
+  # Every program must carry its executable flag. Unpacked and tested file by file, so names with
+  # spaces cannot be mis-split (a listing parsed on spaces would be).
+  local programs=0 f
+  while IFS= read -r -d '' f; do
+    programs=$((programs + 1))
+    if [ ! -x "$f" ]; then p "${f#"$tmp"/} is not executable"; fi
+  done < <(find "$tmp" -path '*/Contents/MacOS/*' -type f ! -name '._*' ! -path '*/__MACOSX/*' -print0)
+  if [ "$programs" -eq 0 ]; then p "no program (Contents/MacOS/...) inside"; fi
+
+  # A licence folder must arrive whole: every file under its source folder must be inside.
+  for ((j = 0; j < ${#LIC_S[@]}; j++)); do
+    expand "${LIC_D[$j]}"; d="$REPLY"; s="$ROOT/${LIC_S[$j]}"
+    if [ ! -e "$s" ]; then p "licence source ${LIC_S[$j]} not found under $ROOT"; continue; fi
+    if [ ! -e "$base/$d" ]; then p "missing licence ${wrap:+$wrap/}$d"; continue; fi
+    if [ -f "$s" ] && [ ! -f "$base/$d" ]; then p "licence ${wrap:+$wrap/}$d is not a file"; continue; fi
+    if [ -d "$s" ] && [ ! -d "$base/$d" ]; then p "licence ${wrap:+$wrap/}$d is not a folder"; continue; fi
+    if [ -d "$s" ]; then
+      if [ -z "$(find "$base/$d" -type f ! -name '.DS_Store' ! -name '._*' -print -quit)" ]; then
+        p "licence folder ${wrap:+$wrap/}$d arrived empty"; continue
+      fi
+      while IFS= read -r -d '' f; do
+        if [ ! -e "$base/$d/${f#"$s"/}" ]; then p "missing licence file ${wrap:+$wrap/}$d/${f#"$s"/}"; fi
+      done < <(find "$s" -type f ! -name '.DS_Store' ! -name '._*' -print0)
+    fi
+  done
+
+  if [ "$problems" -gt 0 ]; then return 1; fi
+  echo "verify-zip: $name: ok ($programs program(s) executable)"
+  return 0
+}
+
+load_version_if_needed() {
+  if [ "$NEEDS_VERSION" = 1 ]; then
+    read_version || exit 1
+  fi
+}
+
+# conf-get <key>: the conf's value for a key, empty when unset, one line per entry for zip. Parsed by
+# the same parse_conf as every other command, so a conf error is exit 2 here too.
+cmd_conf_get() {
+  [ $# -eq 1 ] || usage
+  local i
+  case "$1" in
+    cmake) printf '%s\n' "$C_CMAKE" ;;
+    project) printf '%s\n' "$C_PROJECT" ;;
+    changelog) printf '%s\n' "$C_CHANGELOG" ;;
+    changelog_file) printf '%s\n' "$C_CHLOG_FILE" ;;
+    changelog_optional) printf '%s\n' "$C_CHLOG_OPT" ;;
+    readme) printf '%s\n' "$C_README" ;;
+    readme_v_prefix) printf '%s\n' "$C_VPREFIX" ;;
+    ctest_args) printf '%s\n' "$C_CTEST" ;;
+    zip) for ((i = 0; i < ${#ZIPS[@]}; i++)); do printf '%s\n' "${ZIPS[$i]}"; done ;;
+    *) echo "conf-get: unknown key \"$1\"" >&2; exit 2 ;;
+  esac
+  exit 0
+}
+
+cmd_verify_zip() {
+  LABEL="verify-zip"
+  [ $# -ge 1 ] || usage
+  need_ditto
+  require_zip_conf
+  load_version_if_needed
+  local rc=0 z
+  for z in "$@"; do verify_one "$z" || rc=1; done
+  exit "$rc"
+}
+
+cmd_make_zips() {
+  LABEL="make-zips"
+  [ $# -eq 2 ] || usage
+  need_ditto
+  require_zip_conf
+  local src="$1" out="$2" i j k name wrap s d
+  [ -d "$src" ] || { echo "make-zips: source dir $src not found"; exit 1; }
+  src="$(cd "$src" && pwd)"
+  load_version_if_needed
+  mkdir -p "$out" || exit 2
+  out="$(cd "$out" && pwd)"
+
+  local bad=0
+  for ((i = 0; i < ${#ZIPS[@]}; i++)); do
+    expand "${ZIPS[$i]}"
+    if [ -e "$out/$REPLY" ]; then echo "make-zips: $out/$REPLY already exists: use an empty out-dir"; bad=1; fi
+  done
+  # Look for every source first, so a missing one never leaves half a release behind.
+  for ((j = 0; j < ${#PUT_Z[@]}; j++)); do
+    expand "${PUT_S[$j]}"
+    if [ ! -e "$src/$REPLY" ]; then echo "make-zips: missing $src/$REPLY"; bad=1; fi
+  done
+  for ((j = 0; j < ${#LIC_S[@]}; j++)); do
+    if [ ! -e "$ROOT/${LIC_S[$j]}" ]; then echo "make-zips: missing licence source $ROOT/${LIC_S[$j]}"; bad=1; fi
+  done
+  [ "$bad" -eq 0 ] || exit 1
+
+  mktmp; local stage="$REPLY" made=() rc=0 z
+  # Any failure while staging or zipping removes every zip this run already wrote.
+  abort_make() { echo "make-zips: $1"; for z in "${made[@]}"; do rm -f "$z"; done; exit 1; }
+  for ((i = 0; i < ${#ZIPS[@]}; i++)); do
+    expand "${ZIPS[$i]}"; name="$REPLY"
+    local top="$stage/$i" base
+    mkdir -p "$top"; base="$top"
+    if [ -n "${ZWRAP[$i]}" ]; then expand "${ZWRAP[$i]}"; base="$top/$REPLY"; mkdir -p "$base"; fi
+    for ((j = 0; j < ${#PUT_Z[@]}; j++)); do
+      [ "${PUT_Z[$j]}" = "$i" ] || continue
+      expand "${PUT_S[$j]}"; s="$REPLY"; expand "${PUT_D[$j]}"; d="$REPLY"
+      mkdir -p "$(dirname "$base/$d")"
+      ditto "$src/$s" "$base/$d" || abort_make "could not stage $s"
+    done
+    for ((k = 0; k < ${#LIC_S[@]}; k++)); do
+      expand "${LIC_D[$k]}"; d="$REPLY"
+      mkdir -p "$(dirname "$base/$d")"
+      ditto "$ROOT/${LIC_S[$k]}" "$base/$d" || abort_make "could not stage ${LIC_S[$k]}"
+    done
+    # ditto keeps the executable flags that a plain zip of a CI artifact loses.
+    made[${#made[@]}]="$out/$name"
+    ditto -c -k "$top" "$out/$name" || abort_make "could not write $out/$name"
+  done
+
+  # A zip that fails its own check must not be left lying around to be published.
+  SRCDIR="$src"
+  for z in "${made[@]}"; do
+    if verify_one "$z"; then echo "make-zips: made $z"; else rm -f "$z"; echo "make-zips: deleted $z (failed verify-zip)"; rc=1; fi
+  done
+  exit "$rc"
+}
+
+# ---------------------------------------------------------------- main
+[ $# -ge 1 ] || usage
+SUB="$1"; shift
+case "$SUB" in
+  version-gate|make-zips|verify-zip|conf-get) ;;
+  *) usage ;;
+esac
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --conf) [ $# -ge 2 ] || usage; CONF="$2"; shift 2 ;;
+    --source-dir) [ $# -ge 2 ] || usage; SRCDIR="$2"; shift 2 ;;
+    -*) usage ;;
+    *) ARGS[${#ARGS[@]}]="$1"; shift ;;
+  esac
+done
+[ -n "$CONF" ] || CONF="$KIT_DIR/../release.conf"
+case "$SUB" in version-gate) LABEL="version gate" ;; conf-get) LABEL="conf-get" ;; make-zips) LABEL="make-zips" ;; verify-zip) LABEL="verify-zip" ;; esac
+parse_conf
+case "$SUB" in
+  version-gate) cmd_version_gate "${ARGS[@]}" ;;
+  make-zips) cmd_make_zips "${ARGS[@]}" ;;
+  verify-zip) cmd_verify_zip "${ARGS[@]}" ;;
+  conf-get) cmd_conf_get "${ARGS[@]}" ;;
+esac

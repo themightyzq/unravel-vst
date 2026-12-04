@@ -122,7 +122,7 @@ jobs:
       # and no LC_VERSION_MIN_MACOSX (written for targets below 10.14, has no minos line).
       - name: Verify architectures and minimum macOS 11.0 (macOS)
         if: runner.os == 'macOS'
-        run: bash Scripts/verify_macos_binaries.sh build
+        run: bash tools/verify_macos_binaries.sh build
 
       - name: Ad-hoc codesign (macOS)
         if: runner.os == 'macOS'
@@ -145,36 +145,21 @@ jobs:
             codesign --verify --verbose "$bundle"
           done
 
-      - name: Package (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          # Use ditto rather than cp -r so xattrs (including the just-applied
-          # ad-hoc signature) survive.
-          # Standalone path is build/bin/ per CMakeLists' RUNTIME_OUTPUT_DIRECTORY.
-          mkdir -p release
-          ditto build/Unravel_artefacts/Release/VST3/Unravel.vst3 release/Unravel.vst3
-          ditto build/Unravel_artefacts/Release/AU/Unravel.component release/Unravel.component
-          ditto build/bin/Standalone/Unravel.app release/Unravel.app
-          # Third-party licence texts and Unravel's own GPL-3.0 text ship in every zip.
-          cp -R licenses release/licenses
-          cp LICENSE release/LICENSE
-
-      # Zip on the Mac with ditto, which keeps the Unix executable flag. upload-artifact
-      # stores files without Unix permissions and download-artifact returns them 0644, so a
-      # zip made later on the ubuntu release job had non-executable programs (v1.6.0, audit
-      # item X4). Same asset name and layout as before: Unravel-macOS.zip holding Unravel-macOS/.
+      # The Release kit (tools/release-kit/, settings in tools/release.conf) stages the signed
+      # bundles and the licence texts with ditto and zips them on the Mac, which keeps the Unix
+      # executable flag (v1.6.0's zip, made later on the ubuntu job from a downloaded artifact, lost
+      # it: audit item X4). Same asset name and layout as before: Unravel-macOS.zip holding
+      # Unravel-macOS/ with the three bundles, LICENSE and licenses/. make-zips checks the zip it made
+      # and deletes it if any check fails.
       - name: Zip (macOS)
         if: runner.os == 'macOS'
-        run: |
-          set -e
-          mkdir -p dist
-          ditto release dist/Unravel-macOS
-          (cd dist && ditto -c -k --keepParent Unravel-macOS ../Unravel-macOS.zip)
+        run: bash tools/release-kit/zq-release make-zips build .
 
-      # Fails the job if any program in the zip is not executable.
-      - name: Check macOS zip keeps executable flags
+      # Fails the job if any bundle or licence is missing, any program in the zip is not
+      # executable, or the zip does not hold exactly 3 programs.
+      - name: Check macOS zip
         if: runner.os == 'macOS'
-        run: bash Scripts/check_release_zip.sh --expect 3 Unravel-macOS.zip
+        run: bash tools/check_release_zip.sh --expect 3 Unravel-macOS.zip
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -214,12 +199,13 @@ jobs:
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    # macOS: the zip check unpacks with ditto, which only macOS has.
+    runs-on: macos-latest
     permissions:
       contents: write
 
     steps:
-      # Needed for Scripts/check_release_zip.sh.
+      # Needed for tools/check_release_zip.sh and the Release kit it calls.
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -240,7 +226,7 @@ jobs:
           done
 
       - name: Check macOS zip before publishing
-        run: bash Scripts/check_release_zip.sh --expect 3 Unravel-macOS.zip
+        run: bash tools/check_release_zip.sh --expect 3 Unravel-macOS.zip
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
