@@ -1,6 +1,6 @@
 # Soundminer VST3 Troubleshooting Guide
 
-> This guide is maintained internally by ZQ SFX and synced into this public repository.
+> Synced copy for this public repository. The canonical copy lives in the ZQ SFX JUCE workspace (`JUCE/docs/`); edit that one and re-sync.
 
 ## Supported Platforms/Architectures
 
@@ -90,11 +90,10 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/<YourPlugin>.vst3
 
 ### Sign and Notarize for Distribution
 
-Sign the built bundles with a Developer ID Application certificate and notarize through Apple's
-notary service before distributing. This project ships a local script for that:
+Every ZQ SFX project signs with the shared ZQ SFX notarization script (not part of this repository):
 
 ```bash
-Scripts/sign_and_notarize.sh
+sign_and_notarize.sh --product "<PRODUCT_NAME>" --project-dir <project-dir> --build --install
 ```
 
 This script:

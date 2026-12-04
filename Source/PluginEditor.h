@@ -22,6 +22,14 @@ public:
     void timerCallback() override;
     bool keyPressed (const juce::KeyPress& key) override;   // Cmd-Z / Shift-Cmd-Z undo/redo
 
+    // What the House About box shows (public so the editor test can check it).
+    zqsfx::ui::AboutInfo makeAboutInfo();
+
+    // Window limits. The maximum was 750 x 900 until 1.7.0 (audit N8: too small on a large
+    // screen); the minimum still fits a 13-inch laptop.
+    static constexpr int minWidth = 480, minHeight = 600;
+    static constexpr int maxWidth = 1600, maxHeight = 1200;
+
 private:
     UnravelAudioProcessor& audioProcessor;
 
@@ -46,6 +54,9 @@ private:
     // About-box trigger (style guide section 5).
     zqsfx::ui::LogoMark logo { "Unravel" };
     void showAboutBox();
+    // House Update notice: badges the logo when the Hub's version file names a newer Unravel.
+    // Declared after the logo, so it is destroyed first.
+    std::unique_ptr<zqsfx::ui::UpdateNotice> updateNotice;
 
     // Separation knobs (rotary style). Every parameter slider is a zqsfx::ui::Dial: keyboard
     // focus + focus ring + Shift+arrow fine step; double-click returns to the parameter default
@@ -67,7 +78,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> mixAttachment;
 
     // Level meters (per-stream + output + limiter LED)
-    MeterRail meterRail;
+    MeterRail meterRail { &audioProcessor.activity };   // rests with the processor's ActivityFlag
 
     // Solo/Mute controls (one S/M pair per stream)
     juce::TextButton soloTonalButton;
@@ -96,6 +107,13 @@ private:
     // Preset dropdown -- an action menu (built-ins, then a User Presets section scanned from
     // disk, then Save/Rename/Delete/Reveal), not a "current state" indicator; see setupPresets().
     juce::ComboBox presetSelector;
+
+    // Step to the previous / next preset in menu order (built-ins, then user presets), N6.
+    juce::TextButton presetPrevButton { "<" };
+    juce::TextButton presetNextButton { ">" };
+    juce::StringArray presetStepOrder() const;      // every preset name, in menu order
+    void stepPreset (int delta);
+    void loadPresetByName (const juce::String& name);
 
     // Current-preset indicator, small-label style (like transientEffLabel below): shows the
     // name from the "presetName" APVTS state property, sitting under the combo. Blank once the
@@ -149,13 +167,15 @@ private:
     // catches the one case none of the editor's own call sites already handles explicitly:
     // setStateInformation() reaching the processor directly from the host.
     void valueTreeRedirected (juce::ValueTree&) override;
+    // Made once in the constructor (message thread) so valueTreeRedirected can copy it off-thread.
+    juce::Component::SafePointer<UnravelAudioProcessorEditor> selfRef_ { this };
 
     // Spectrum scale toggle
     juce::TextButton scaleToggleButton;
 
-    // Tooltip window (required for tooltips to display)
-    // 300ms delay for faster feedback (accessibility improvement)
-    juce::TooltipWindow tooltipWindow{this, 300};
+    // Tooltip window (required for tooltips to display). 500 ms, the House delay (docs/HOUSE.md,
+    // Behaviour), so tooltips appear the same way in every ZQ SFX Product (was 300 ms until 1.7.0).
+    juce::TooltipWindow tooltipWindow{this, 500};
 
     // UI Constants
     static constexpr int defaultWidth = 520;
@@ -174,7 +194,15 @@ private:
     {
         return spectrumHeight + juce::jmax(0, (getHeight() - baseEditorHeight) / 3);
     }
-    static constexpr int knobAreaHeight  = 100;
+    static constexpr int knobAreaHeight  = 100;   // at the minimum window height
+
+    // The knob row grows with the window too (a sixth of any extra height, capped at twice the
+    // minimum), so the knobs don't stay thumbnail-sized beside a huge XY pad at 1600 x 1200.
+    int currentKnobAreaHeight() const noexcept
+    {
+        return juce::jmin(2 * knobAreaHeight,
+                          knobAreaHeight + juce::jmax(0, (getHeight() - baseEditorHeight) / 6));
+    }
     static constexpr int soloMuteHeight  = 50;
 
     // Colors (from the shared Theme palette). bgDark/bgMid/bgLight/accent/textDim were
@@ -192,9 +220,7 @@ private:
     void setupKnobs();
     void setupSoloMute();
     void setupPresets();
-    void loadPreset(float tonalDb, float noiseDb, float transientDb,
-                    float separation, float focus, float floor, float brightness,
-                    const juce::String& presetName);
+    void loadBuiltInPreset (int menuId);
     void drawBackground(juce::Graphics& g);
     void drawSectionDividers(juce::Graphics& g);
 

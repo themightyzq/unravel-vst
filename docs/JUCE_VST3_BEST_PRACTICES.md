@@ -84,7 +84,7 @@ juce_add_plugin(YourPlugin
     IS_MIDI_EFFECT FALSE              # TRUE only for MIDI-only effects
 
     # === UI SETTINGS ===
-    EDITOR_WANTS_KEYBOARD_FOCUS FALSE # Allow host shortcuts while UI open
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE  # Typed values need keys (House rule). Soundminer shortcuts with the window open: being checked in DePump's walk (AT-65)
 
     # === BUILD SETTINGS ===
     COPY_PLUGIN_AFTER_BUILD TRUE      # Auto-install after build
@@ -433,8 +433,7 @@ rm ~/Library/Application\ Support/SoundminerV6/plugins.sqlite
 
 ### Pro Tools
 
-- Requires AAX format (not covered here)
-- VST3 support via third-party wrappers
+- Unsupported, permanently: Pro Tools loads only AAX, and ZQ SFX never builds AAX.
 
 ---
 
@@ -527,8 +526,8 @@ rm -rf build && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
 # Verify Universal Binary
 file build/*_artefacts/Release/VST3/*.vst3/Contents/MacOS/*
 
-# Sign and notarize
-./Scripts/sign_and_notarize.sh
+# Sign and notarize (with the ZQ SFX shared signing script, not part of this repository)
+sign_and_notarize.sh --product "YourPlugin" --project-dir <project-dir> --install
 
 # Install
 cp -R YourPlugin.vst3 ~/Library/Audio/Plug-Ins/VST3/

@@ -12,12 +12,10 @@ class UnravelAudioProcessor;
  * LFlOw's PresetManager uses for its own `.lflowpreset` files, just under Unravel's own
  * product folder.
  *
- * load() replaces the processor's full APVTS state, then calls
- * UnravelAudioProcessor::requestParameterStateSnap() so playback continuing across the load
- * doesn't ramp/swoosh (the same snap the built-in presets and setStateInformation() already
- * request -- see PluginProcessor.cpp), and stamps a "presetName" property directly onto
- * apvts.state so the loaded name survives a host save/reload (getStateInformation() persists
- * the whole state tree, properties included) and PluginEditor can show it.
+ * load() reads the file's parameter values and hands them to
+ * UnravelAudioProcessor::applyPreset(), which sets every parameter as ONE undo step, requests
+ * the smoother snap (no ramp/swoosh across the load) and stamps a "presetName" property onto
+ * apvts.state so the loaded name survives a host save/reload and PluginEditor can show it.
  *
  * THREADING: message thread only. Every function here does file I/O (or, for load(), triggers
  * an APVTS replaceState()) and must never be called from processBlock() or any audio-thread
@@ -43,8 +41,8 @@ namespace UserPresets
     juce::Result save (const juce::String& name, juce::AudioProcessorValueTreeState& apvts,
                        bool overwrite = false);
 
-    // Loads `name`: parses its file, replaces the processor's APVTS state, requests a
-    // parameter-state snap, and sets "presetName" = name on apvts.state. Fails -- leaving the
+    // Loads `name`: parses its file and applies its parameter values through
+    // UnravelAudioProcessor::applyPreset() (one undo step, snap, "presetName" = name). Fails -- leaving the
     // processor's state untouched -- if the file doesn't exist or doesn't parse as XML or its
     // root tag isn't the APVTS state type (a foreign/corrupt file).
     juce::Result load (const juce::String& name, UnravelAudioProcessor& processor);

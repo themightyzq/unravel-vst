@@ -50,7 +50,7 @@ How aggressively the tonal/noise split is enforced. Low values let the two share
 
 ### Focus (−100 … +100)
 
-Biases the detection algorithm. Negative values tell it *"treat ambiguous content as tonal"* (so more goes to the tonal output). Positive values say *"treat it as noise"*. Zero is neutral / balanced. Useful when the auto-detection isn't quite landing where you want.
+Biases the detection algorithm. Negative values tell it *"treat ambiguous content as tonal"* (so more goes to the tonal output). Positive values say *"treat it as noise"*. Zero is neutral / balanced. Useful when the auto-detection isn't quite landing where you want. The readout says which way and how far ("Tonal 40", "Noise 15", "Neutral" at 0); you can type it in that form or as a plain number (-40).
 
 ### Floor (0 – 100 %)
 
@@ -66,11 +66,15 @@ Wet/dry blend, applied after everything else (separation, gains, brightness). Th
 
 ### Meters (between the pad and the Transient fader)
 
-Four thin bars: tonal (blue), noise (orange), transient (yellow) — each showing that stream's post-gain level — plus the output (teal) with a peak-hold tick. The red strip at the top lights when the built-in safety limiter engages (output approaching full scale — back something off). Levels are approximate, referenced to full scale.
+Four thin bars: tonal (sky blue, "T"), noise (purple, "N"), transient (yellow, "R") — each showing that stream's post-gain level — plus the output ("OUT", green to amber) with a peak-hold tick. The red strip at the top lights when the built-in safety limiter engages (output approaching full scale — back something off). Levels are approximate, referenced to full scale. Bars fall at 20 dB per second and the peak-hold tick at 10 dB per second. The meters and the spectrum rest after 2 seconds of silent input, or while the window is hidden: they stop moving and the spectrum shows a dim ZQ SFX mark until sound comes back.
 
 ### A/B compare (header, next to Bypass)
 
-Two settings slots. The button shows the slot you're **on**; clicking stores your current settings into it and switches to the other. First press copies the current sound over (so nothing changes audibly) — tweak, then toggle to compare. **Cmd-Z / Shift-Cmd-Z** (Ctrl on Windows/Linux) undoes and redoes parameter edits while the editor has keyboard focus.
+Two settings slots. The button shows the slot you're **on**; clicking stores your current settings into it and switches to the other. First press copies the current sound over (so nothing changes audibly) — tweak, then toggle to compare. Since 1.7.0 both slots, and which one is active, are saved with your session and come back when you reopen it. **Cmd-Z / Shift-Cmd-Z** (Ctrl on Windows/Linux) undoes and redoes parameter edits while the editor has keyboard focus; loading a preset is one undo step, so one Cmd-Z takes you back to the sound you had before it. Switching A/B clears the undo history.
+
+### Typing a value, resetting a knob
+
+Right-click any knob or the Transient fader for **Type a value…** and **Reset to default**, or press Return on a focused one. Text is read the way the control shows it ("-12 dB", "40%"); a value outside the range is limited to it. A typed value reaches your DAW as one complete change, so automation recording picks it up. Double-click also resets a control to its default.
 
 ### Solo / Mute (per stream)
 
@@ -83,7 +87,7 @@ Useful for auditioning what the algorithm has assigned to each stream. Loading a
 
 ### Presets
 
-A loader, not a "current state" indicator — pick one to apply its full setting; the menu then resets to "Presets" because the moment you tweak a knob the menu would otherwise be wrong. Built-ins:
+A loader, not a "current state" indicator — pick one to apply its full setting; the menu then resets to "Presets" because the moment you tweak a knob the menu would otherwise be wrong. The name of the loaded preset shows under the menu until you change a control. The **<** and **>** buttons either side of the menu load the previous or next preset in menu order (built-ins, then your own), wrapping round at the ends; with no preset loaded, **>** starts at the first and **<** at the last. Built-ins:
 
 **General**
 - **Default** — neutral / reset (all three streams at 0 dB, 85 % separation, no focus, no floor, no brightness shift).
@@ -103,15 +107,21 @@ Each preset sets the **full** state, including clearing all Solo / Mute and turn
 
 ### Bypass
 
-The host's bypass control is mapped to this parameter (via JUCE's `getBypassParameter`), so the DAW's generic bypass routes correctly. While bypassed, the spectrum display goes to its "Waiting for audio…" state.
+The host's bypass control is mapped to this parameter (via JUCE's `getBypassParameter`), so the DAW's generic bypass routes correctly. Either way, the bypassed signal is delayed by the same 2048 samples as the processed one, so a bypassed track stays lined up with the rest of the session. While bypassed, the spectrum display goes to its "Waiting for audio…" state.
+
+### About box and update notice
+
+Click the ZQ SFX mark at the right of the header for the About box: version, the plugin's delay ("Delay: 2048 samples (42.7 ms at 48 kHz)"), credits, licence and links. Escape, Close or a click outside closes it. Once a day at most, when the window opens, Unravel checks a small file on the ZQ SFX website for a newer version. If one exists, the mark shows a "!" and the About box offers it, with **Later**, **Skip this version** and a **Check for updates** switch (shared by every ZQ SFX product on the computer). Nothing is downloaded or installed, and the check sends nothing about you or your session.
 
 ---
 
 ## Latency
 
-Unravel reports **~43 ms of latency at 48 kHz** (2048 samples = one full analysis window of the 2048-point STFT). The figure is deliberately a full window rather than the theoretical minimum: it makes the plugin's real delay identical at **every** host buffer size — small buffers (64/128/256), odd sizes, and variable-block hosts like REAPER all stay sample-exact against PDC. All hosts that perform Plugin Delay Compensation align this automatically — your tracks stay in time. PDC is on by default in Logic, Live, Cubase, Reaper, Pro Tools, and Soundminer.
+Unravel reports **2048 samples of latency**: 46.4 ms at 44.1 kHz, 42.7 ms at 48 kHz, 21.3 ms at 96 kHz (one full analysis window of the 2048-point STFT). The figure is deliberately a full window rather than the theoretical minimum: it makes the plugin's real delay identical at **every** host buffer size — small buffers (64/128/256), odd sizes, and variable-block hosts like REAPER all stay sample-exact against PDC. All hosts that perform Plugin Delay Compensation align this automatically — your tracks stay in time. PDC is on by default in Logic, Live, Cubase, Reaper and Soundminer. (Pro Tools cannot host Unravel at all: it needs AAX, which is not built.)
 
-If you're monitoring *through* the plugin live (recording while listening), you'll hear the 43 ms — that's not what Unravel is designed for. Use it for mixing, editing, restoration, and sound design.
+Controls are read once per audio block and smoothed over 20 ms, not per sample, so very fast automation is slightly rounded. The README's "Known limitations" section lists the other measured limits.
+
+If you're monitoring *through* the plugin live (recording while listening), you'll hear the delay — that's not what Unravel is designed for. Use it for mixing, editing, restoration, and sound design.
 
 ---
 
@@ -155,7 +165,7 @@ That's expected at the defaults (Tonal 0 dB / Noise 0 dB at the centre of the XY
 
 ### Spectrum shows "Waiting for audio…" but my track is playing
 
-**Bypass is on** — the spectrum intentionally clears when bypassed. (In older builds the spectrum also stayed blank at unity gains; since the C6 fix the analysis runs continuously, so at default settings the display is live the moment audio plays.)
+**Bypass is on** — the spectrum intentionally clears when bypassed. If it shows only a dim ZQ SFX mark, it is resting: no input above -80 dBFS for 2 seconds (or the window was hidden). It wakes at the first loud block. (In older builds the spectrum also stayed blank at unity gains; since the C6 fix the analysis runs continuously, so at default settings the display is live the moment audio plays.)
 
 ### High CPU?
 

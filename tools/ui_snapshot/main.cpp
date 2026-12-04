@@ -27,7 +27,19 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <cstdlib>
 #include <iostream>
+
+// POSIX setenv, or its Windows equivalent (the tools build on every CI platform).
+static void setTestEnv (const char* name, const char* value, int)
+{
+   #if JUCE_WINDOWS
+    _putenv_s (name, value);
+   #else
+    setenv (name, value, 1);
+   #endif
+}
+
 
 int main (int argc, char** argv)
 {
@@ -36,6 +48,13 @@ int main (int argc, char** argv)
         std::cerr << "usage: unravel_ui_snapshot <out.png> [scale] [width height]\n";
         return 2;
     }
+
+    // The editor's House update check must not fetch or write the real settings folder from a
+    // snapshot run (zqsfx_ui 0.7.1 switches). Set before any editor exists.
+    setTestEnv ("ZQSFX_UPDATE_URL", "off", 1);
+    setTestEnv ("ZQSFX_UPDATE_SETTINGS_DIR",
+            juce::File::getSpecialLocation (juce::File::tempDirectory)
+                .getChildFile ("unravel_ui_snapshot_updates").getFullPathName().toRawUTF8(), 1);
 
     juce::ScopedJuceInitialiser_GUI gui;
     const juce::File out = juce::File::getCurrentWorkingDirectory().getChildFile (juce::String (argv[1]));
@@ -58,7 +77,7 @@ int main (int argc, char** argv)
     {
         const int w = juce::String (argv[3]).getIntValue();
         const int h = juce::String (argv[4]).getIntValue();
-        editor->setSize (w, h); // within setResizeLimits(480, 600, 750, 900) if given a valid size
+        editor->setSize (w, h); // within setResizeLimits(480, 600, 1600, 1200) if given a valid size
     }
 
     const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, scale);

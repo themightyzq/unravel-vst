@@ -84,7 +84,8 @@ namespace
     }
 }
 
-SpectrumDisplay::SpectrumDisplay()
+SpectrumDisplay::SpectrumDisplay(zqsfx::ui::ActivityFlag* activity)
+    : rest(*this, activity, [this](bool) { updateTimerState(); repaint(); })
 {
     setOpaque(true);
     // Timer is started lazily once the component is actually shown — see
@@ -130,7 +131,7 @@ void SpectrumDisplay::parentHierarchyChanged()
 
 void SpectrumDisplay::updateTimerState()
 {
-    const bool shouldRun = isEnabled && isShowing();
+    const bool shouldRun = isEnabled && isShowing() && ! rest.isResting();
     if (shouldRun && ! isTimerRunning())
         startTimerHz(30);  // 30 FPS for smooth visuals
     else if (! shouldRun && isTimerRunning())
@@ -139,6 +140,10 @@ void SpectrumDisplay::updateTimerState()
 
 void SpectrumDisplay::setSampleRate(double sampleRate)
 {
+    // The editor calls this on every 30 Hz tick: only a real change repaints, so a resting
+    // display really stops drawing.
+    if (juce::approximatelyEqual(sampleRate, currentSampleRate))
+        return;
     currentSampleRate = sampleRate;
     repaint();
 }
@@ -198,6 +203,14 @@ void SpectrumDisplay::timerCallback()
 void SpectrumDisplay::paint(juce::Graphics& g)
 {
     drawBackground(g);
+
+    // Resting (hidden, or 2 s of silent input): the screen keeps its glass and shows only the
+    // dim company mark, instead of a frozen spectrum or the "waiting" text.
+    if (rest.isResting())
+    {
+        zqsfx::ui::drawRestingMark(g, getLocalBounds().toFloat());
+        return;
+    }
 
     if (!isEnabled)
     {

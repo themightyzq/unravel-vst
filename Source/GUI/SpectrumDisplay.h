@@ -45,8 +45,15 @@ public:
                                                 std::vector<float>& /* transientMask */,
                                                 std::vector<float>& /* noiseMask */)>;
 
-    SpectrumDisplay();
+    // activity: the processor's ActivityFlag (outlives this display). The display rests while
+    // hidden or after 2 s of silent input: the timer stops and paint() shows the dim mark
+    // (zqsfx_ui House "resting displays", audit N2). nullptr = rest only while hidden.
+    explicit SpectrumDisplay(zqsfx::ui::ActivityFlag* activity);
     ~SpectrumDisplay() override;
+
+    bool isResting() const noexcept { return rest.isResting(); }
+    // Re-decide now instead of at the next 4 Hz tick (the editor test has no message loop).
+    void checkRestingNow() { rest.poll(); }
 
     /** Set the callback used to pull a thread-safe spectrum snapshot from the processor. */
     void setSnapshotCallback(SnapshotCallback cb);
@@ -87,7 +94,8 @@ private:
     // Timer callback for visual updates
     void timerCallback() override;
 
-    // Start/stop the refresh timer to match "enabled AND showing".
+    // Start/stop the refresh timer to match "enabled AND showing AND not resting". The one
+    // place the timer is decided, so the RestClock and visibility changes never fight over it.
     void updateTimerState();
 
     // Data callback (thread-safe snapshot) + scratch buffers it fills.
@@ -145,6 +153,9 @@ private:
     const juce::Colour tonalColour      { Theme::tonal.withAlpha(0.53f) };      // translucent tonal overlay
     const juce::Colour transientColour  { Theme::transient.withAlpha(0.6f) };   // translucent transient overlay
     const juce::Colour noiseColour      { Theme::noise.withAlpha(0.53f) };      // translucent noise overlay
+
+    // Last member: its callback touches the members above, and it is destroyed first.
+    zqsfx::ui::RestClock rest;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectrumDisplay)
 };

@@ -1,6 +1,6 @@
 #!/bin/bash
 # FAST tier — every commit. Builds the test programs CTest knows about (into build-check/,
-# arm64 Release, never installed) and runs CTest. The program list comes from CTest itself
+# arm64, Release optimisation without link-time optimisation, never installed) and runs CTest. The program list comes from CTest itself
 # (`ctest -N -V`), so a newly registered test is built and run without editing this file.
 # Before a `dv commit` that changes this folder, the JUCE repo's .dvhooks/pre-commit runs it (through
 # the JUCE root's tools/check.sh --hook); zq-commit-gate runs it before Claude's dv and git commits.
@@ -32,9 +32,19 @@ step() {
 }
 echo "fast check: $(basename "$PWD")"
 # ---- project steps ----
+# RelWithDebInfo carrying Release's flags (-O3, no -g): Release optimisation without JUCE's link-time
+# optimisation, which juce_recommended_lto_flags switches on for the Release config only and which made
+# every relink of the test programs slow. The full tier still builds real Release.
+cfg=RelWithDebInfo
 configure() {
   [ -f build-check/CMakeCache.txt ] && return 0
-  cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+  # Ninja when installed: with many test programs, Make spends tens of seconds only checking them.
+  local gen=""; command -v ninja >/dev/null 2>&1 && gen="-G Ninja"
+  local opt="-O3 -DNDEBUG"
+  # shellcheck disable=SC2086
+  cmake -S . -B build-check $gen -DCMAKE_BUILD_TYPE=$cfg -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_C_FLAGS_RELWITHDEBINFO="$opt" -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="$opt" \
+    -DCMAKE_OBJC_FLAGS_RELWITHDEBINFO="$opt" -DCMAKE_OBJCXX_FLAGS_RELWITHDEBINFO="$opt"
 }
 # The CMake target behind each CTest entry, read from its command line. Test names are not
 # target names here: Catch2 lists one entry per test case (or <target>_NOT_BUILT before the
@@ -59,11 +69,12 @@ build_tests() {
   [ -n "$targets" ] || { echo "CTest lists no tests in build-check"; return 1; }
   echo "targets:" $targets
   # shellcheck disable=SC2086
-  cmake --build build-check --config Release --parallel 10 --target $targets
+  cmake --build build-check --config "$cfg" --parallel 10 --target $targets
 }
+step "version agrees (CMake, CHANGELOG, README)" tools/version_gate.sh
 step "configure build-check (first run only)" configure
 step "build the CTest programs" build_tests
-step "ctest" ctest --test-dir build-check -C Release --output-on-failure --no-tests=error
+step "ctest" ctest --test-dir build-check -C "$cfg" --output-on-failure --no-tests=error
 # ----------------------------------------------------------
 if [ "$fail" -ne 0 ]; then echo "FAST CHECK FAILED"; exit 1; fi
 echo "FAST CHECK PASSED"

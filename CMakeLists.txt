@@ -27,7 +27,11 @@ endif()
 # isolation, house UI). Deployment target stays 11.0.
 # 1.5.0: user presets, foreign-preset rejection, VST3 compatibility with
 # pre-1.3.1 sessions.
-project(Unravel VERSION 1.6.0)
+# 1.7.0: re-release for the ZQ SFX Hub (audit 2026-11-18): zqsfx_ui v0.7.3 House wave (About
+# box, update notice, typed values, resting displays), reset() clears stale audio, preset load
+# is one undo step, preset Prev/Next, bigger window, A/B kept with the session, microphone
+# permission, release zips keep the executable flag.
+project(Unravel VERSION 1.7.0)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -43,7 +47,7 @@ add_subdirectory(JUCE)
 include(FetchContent)
 FetchContent_Declare(zqsfx_ui
     GIT_REPOSITORY https://github.com/themightyzq/zqsfx_ui.git
-    GIT_TAG v0.5.0
+    GIT_TAG v0.7.3
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(zqsfx_ui)
 
@@ -101,6 +105,10 @@ juce_add_plugin(Unravel
     COMPANY_WEBSITE "https://www.zq-sfx.com"
     COMPANY_EMAIL "connect@zq-sfx.com"
     COMPANY_COPYRIGHT "Copyright (c) 2026 ZQ SFX"
+    # The Standalone takes live input; without these macOS never asks for the microphone and
+    # the input stays silent (audit X1).
+    MICROPHONE_PERMISSION_ENABLED TRUE
+    MICROPHONE_PERMISSION_TEXT "Unravel processes live audio input."
     BUNDLE_ID "com.zqsfx.unravel"
     PLUGIN_DESCRIPTION "Spectral decomposition plugin for tonal/noise separation"
 )
@@ -140,6 +148,7 @@ target_sources(Unravel
         Source/Parameters/ParameterDefinitions.h
         Source/Presets/UserPresets.cpp
         Source/Presets/UserPresets.h
+        Source/Presets/BuiltInPresets.h
 )
 
 # Add binary data (empty for now)
@@ -228,9 +237,16 @@ target_link_libraries(unravel_preset_check PRIVATE
     juce::juce_audio_utils
     juce::juce_dsp)
 
+# Every test that can open the editor keeps the House update check off the network and out of
+# the real ~/Library/Application Support/ZQ SFX/Updates (zqsfx_ui 0.7.1). The programs also set
+# these themselves in main(), so running one by hand is just as safe.
+set(UNRAVEL_TEST_UPDATE_ENV
+    "ZQSFX_UPDATE_URL=off"
+    "ZQSFX_UPDATE_SETTINGS_DIR=${CMAKE_BINARY_DIR}/test_output/update_settings")
+
 add_test(NAME UserPresetsRoundTrip COMMAND unravel_preset_check)
 set_tests_properties(UserPresetsRoundTrip PROPERTIES
-    ENVIRONMENT "UNRAVEL_PRESET_DIR=${CMAKE_BINARY_DIR}/test_output/user_presets")
+    ENVIRONMENT "UNRAVEL_PRESET_DIR=${CMAKE_BINARY_DIR}/test_output/user_presets;${UNRAVEL_TEST_UPDATE_ENV}")
 
 # ---- Editor controls check (ctest) ----
 # Opens the real editor headlessly (same pattern as unravel_preset_check) and walks its
@@ -249,4 +265,25 @@ target_link_libraries(unravel_editor_controls_check PRIVATE
     juce::juce_dsp)
 
 add_test(NAME EditorControls COMMAND unravel_editor_controls_check)
+set_tests_properties(EditorControls PROPERTIES
+    ENVIRONMENT "UNRAVEL_PRESET_DIR=${CMAKE_BINARY_DIR}/test_output/editor_presets;${UNRAVEL_TEST_UPDATE_ENV}")
+
+# ---- Processor behaviour check (ctest) ----
+# Drives the real processor with no editor: host and parameter bypass keep the 2048-sample delay,
+# reset() and leaving bypass let no old audio out, A/B slots survive a session save, a preset
+# load is one undo step, and the resting-display activity flag sees loud blocks only.
+juce_add_console_app(unravel_processor_check PRODUCT_NAME "unravel_processor_check")
+target_sources(unravel_processor_check PRIVATE tools/processor_check/main.cpp)
+target_include_directories(unravel_processor_check PRIVATE
+    Source
+    $<TARGET_PROPERTY:Unravel,JUCE_GENERATED_SOURCES_DIRECTORY>)
+target_link_libraries(unravel_processor_check PRIVATE
+    Unravel
+    zqsfx::ui
+    juce::juce_audio_utils
+    juce::juce_dsp)
+
+add_test(NAME ProcessorBehaviour COMMAND unravel_processor_check)
+set_tests_properties(ProcessorBehaviour PROPERTIES
+    ENVIRONMENT "UNRAVEL_PRESET_DIR=${CMAKE_BINARY_DIR}/test_output/processor_presets;${UNRAVEL_TEST_UPDATE_ENV}")
 

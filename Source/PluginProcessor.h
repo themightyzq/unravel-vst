@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include <juce_dsp/juce_dsp.h>
+#include <zqsfx_ui/audio/ActivityFlag.h>
 #include "DSP/HPSSProcessor.h"
 #include "Parameters/ParameterDefinitions.h"
 
@@ -13,6 +14,13 @@ public:
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+
+    // Host "forget everything" (VST3 setProcessing(false), AU Reset): transport stop, relocate,
+    // offline-render start. Clears the STFT rings, the mask history, the delay line, the
+    // brightness filter and the smoothers so no old audio can come out afterwards.
+    // Can arrive on any thread, so it only raises a flag; the next processBlock (or
+    // processBlockBypassed) does the clearing on the audio thread, allocation-free.
+    void reset() override;
 
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
 
@@ -76,8 +84,17 @@ public:
     // === A/B compare (message thread only). Two full-state slots; toggling
     // stores the current state into the active slot and recalls the other
     // (first toggle to an empty slot copies the current state = no change).
-    bool isSlotB() const noexcept { return currentSlotIsB_; }
+    bool isSlotB() const noexcept { return currentSlotIsB_.load(std::memory_order_relaxed); }
     void toggleAB();
+
+    // === Presets (message thread only). Sets every parameter to `plainValues` (a parameter
+    // missing from the set goes to its default) as ONE undo step, stamps "presetName", and
+    // asks the audio thread to snap its smoothers. Built-in and user presets both come here.
+    void applyPreset (const juce::NamedValueSet& plainValues, const juce::String& presetName);
+
+    // Resting displays (zqsfx_ui House): the audio thread notes each block's input peak here;
+    // the spectrum and meters read it to stop animating after 2 s of silence.
+    zqsfx::ui::ActivityFlag activity;
 
     // === Metering (audio thread writes; UI reads; relaxed atomics). The
     // per-stream values are relayed from channel 0's HPSS inside processBlock
@@ -118,9 +135,22 @@ private:
     std::vector<float> dryScratch_;     // sized maxBlockSize in prepareToPlay
     std::vector<float> mixScratch_;     // per-sample mix curve while ramping
 
-    // A/B slots (message thread only)
+    // A/B slots (message thread; also read by getStateInformation, which some hosts call off
+    // the message thread, hence the lock: never taken on the audio thread). Saved with the
+    // session as an "ABSlots" child of the state copy, never in the live apvts.state, so user
+    // presets (copies of apvts.state) carry no slots and slots never nest.
     juce::ValueTree slotA_, slotB_;
-    bool currentSlotIsB_ = false;
+    std::atomic<bool> currentSlotIsB_ { false };
+    juce::CriticalSection abLock_;   // held only while reading/writing the slot trees, never across host calls
+    static constexpr const char* kABSlotsType = "ABSlots";
+    // Which slot the live state belongs to, stamped on the tree each toggle installs. A save reads
+    // it from the same copy as the parameter values, so the two can never disagree, even if a
+    // host saves in the middle of a toggle.
+    static constexpr const char* kActiveSlotProp = "abActiveSlot";
+    // Bumped by every session restore; a toggle that overlapped one drops its own result.
+    uint32_t stateGeneration_ = 0;   // guarded by abLock_
+    // Removes every ABSlots child (a 1.6.0 round trip can leave one inside the state or a slot).
+    static void stripABSlots(juce::ValueTree& tree);
 
     // Meters (post-everything output + relayed per-stream levels; audio
     // thread writes, relaxed)
@@ -173,6 +203,10 @@ private:
     // new APVTS values (already published via replaceState) are visible to
     // the snap path.
     std::atomic<bool> snapRequested_ { false };
+
+    // reset() -> audio thread (see reset()). Same handshake as snapRequested_.
+    std::atomic<bool> resetRequested_ { false };
+    void applyPendingResetOnAudioThread() noexcept;
 
     // Live editor size reported by the editor's resized() (see setEditorSize).
     // 0 means the editor hasn't reported a size this session, so

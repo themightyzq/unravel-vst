@@ -2,6 +2,7 @@
 #include "PluginEditor.h"
 #include "Parameters/ParameterDefinitions.h"
 #include "Presets/UserPresets.h"
+#include "Presets/BuiltInPresets.h"
 
 UnravelAudioProcessorEditor::UnravelAudioProcessorEditor(UnravelAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p)
@@ -17,7 +18,9 @@ UnravelAudioProcessorEditor::UnravelAudioProcessorEditor(UnravelAudioProcessor& 
     addAndMakeVisible(xyPad.get());
 
     // Spectrum Display
-    spectrumDisplay = std::make_unique<SpectrumDisplay>();
+    // The display rests (stops animating, shows the dim mark) while hidden or after 2 s of
+    // silent input; the processor's ActivityFlag tells it when sound is flowing.
+    spectrumDisplay = std::make_unique<SpectrumDisplay>(&audioProcessor.activity);
     spectrumDisplay->setSnapshotCallback(
         [this](std::vector<float>& mag,
                std::vector<float>& tonal,
@@ -68,7 +71,9 @@ UnravelAudioProcessorEditor::UnravelAudioProcessorEditor(UnravelAudioProcessor& 
     int focusOrder = 1;
     bypassButton.setExplicitFocusOrder(focusOrder++);
     abButton.setExplicitFocusOrder(focusOrder++);
+    presetPrevButton.setExplicitFocusOrder(focusOrder++);
     presetSelector.setExplicitFocusOrder(focusOrder++);
+    presetNextButton.setExplicitFocusOrder(focusOrder++);
     xyPad->setExplicitFocusOrder(focusOrder++);
     transientGainSlider.setExplicitFocusOrder(focusOrder++);
     separationKnob.setExplicitFocusOrder(focusOrder++);
@@ -86,7 +91,7 @@ UnravelAudioProcessorEditor::UnravelAudioProcessorEditor(UnravelAudioProcessor& 
 
     // Window configuration
     setResizable(true, true);
-    setResizeLimits(480, 600, 750, 900);
+    setResizeLimits(minWidth, minHeight, maxWidth, maxHeight);
     // Restore the last editor size. Prefer the processor's live size (set if
     // the editor was opened earlier this session), so close/reopen restores
     // the current size; otherwise fall back to the persisted state, then the
@@ -97,7 +102,7 @@ UnravelAudioProcessorEditor::UnravelAudioProcessorEditor(UnravelAudioProcessor& 
     const int liveH = audioProcessor.getEditorHeight();
     const int storedW = liveW > 0 ? liveW : static_cast<int>(state.getProperty("editorWidth",  defaultWidth));
     const int storedH = liveH > 0 ? liveH : static_cast<int>(state.getProperty("editorHeight", defaultHeight));
-    setSize(juce::jlimit(480, 750, storedW), juce::jlimit(600, 900, storedH));
+    setSize(juce::jlimit(minWidth, maxWidth, storedW), juce::jlimit(minHeight, maxHeight, storedH));
 
     // Watch for whole-state replacements (UserPresets::load(), toggleAB(), and -- the one case
     // none of the editor's own call sites can see directly -- a host calling
@@ -168,20 +173,36 @@ void UnravelAudioProcessorEditor::setupHeader()
     // tooltip/title/description ("About Unravel") from the productName ctor arg.
     logo.onClick = [this] { showAboutBox(); };
     addAndMakeVisible(logo);
+
+    // House Update notice: checks the Hub's version file at most once a day, in the background,
+    // and badges the logo when a newer Unravel exists. Never downloads anything. Tests switch it
+    // off with ZQSFX_UPDATE_URL=off (zqsfx_ui 0.7.1).
+    updateNotice = std::make_unique<zqsfx::ui::UpdateNotice>(logo, "unravel", JucePlugin_VersionString);
+}
+
+zqsfx::ui::AboutInfo UnravelAudioProcessorEditor::makeAboutInfo()
+{
+    zqsfx::ui::AboutInfo info;
+    info.productName = "Unravel";
+    info.version     = JucePlugin_VersionString;   // from CMakeLists.txt project(... VERSION ...)
+    // The old AlertWindow box's credit lines; company, licence and contact are the House
+    // box's own rows now.
+    info.credits     = { "Built with JUCE.",
+                         "Fonts: Barlow Condensed, VT323, IBM Plex Mono (SIL OFL).",
+                         "Knobs: CC0 designs from the g200kg KnobGallery." };
+    info.sourceUrl   = "https://github.com/themightyzq/unravel-vst";
+    info.processor   = &audioProcessor;   // the "Delay:" row, read live (2048 samples)
+    info.productId   = "unravel";         // the box's own Update panel
+    return info;
 }
 
 void UnravelAudioProcessorEditor::showAboutBox()
 {
-    // ASCII-only (project rule); product name + version from the real build
-    // (JucePlugin_VersionString, generated from CMakeLists.txt's project(... VERSION
-    // ...)), not a hand-maintained literal that could drift from it.
-    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "About Unravel",
-        juce::String("Unravel ") + JucePlugin_VersionString +
-            "\n\nZQ SFX - https://www.zq-sfx.com - connect@zq-sfx.com\n"
-            "Free software under GPL-3.0-or-later. Built with JUCE.\n"
-            "Fonts: Barlow Condensed, VT323, IBM Plex Mono (SIL OFL).\n"
-            "Knobs: CC0 designs from the g200kg KnobGallery.",
-        "Close", this);
+    // The House About box (zqsfx_ui): one card over the editor; Escape, Close or a click
+    // outside closes it and focus returns to the logo.
+    if (updateNotice != nullptr)
+        updateNotice->refresh();
+    zqsfx::ui::AboutBox::show(*this, makeAboutInfo(), &logo);
 }
 
 void UnravelAudioProcessorEditor::setupKnobs()
@@ -417,6 +438,22 @@ void UnravelAudioProcessorEditor::setupPresets()
     presetSelector.onChange = [this]() { handlePresetMenuSelection(); };
     addAndMakeVisible(presetSelector);
 
+    // Previous / next preset (N6): step through the menu's presets in order without opening it.
+    const auto setupStep = [this](juce::TextButton& b, int delta, const juce::String& title,
+                                  const juce::String& tip)
+    {
+        b.setTooltip(tip);
+        b.setTitle(title);
+        b.setDescription(tip);
+        b.setHasFocusOutline(true);
+        b.onClick = [this, delta] { stepPreset(delta); };
+        addAndMakeVisible(b);
+    };
+    setupStep(presetPrevButton, -1, "Previous preset",
+              "Previous preset: load the one before the current preset in the menu.");
+    setupStep(presetNextButton, +1, "Next preset",
+              "Next preset: load the one after the current preset in the menu.");
+
     refreshPresetMenuItems();
 }
 
@@ -424,17 +461,14 @@ void UnravelAudioProcessorEditor::refreshPresetMenuItems()
 {
     presetSelector.clear(juce::dontSendNotification);
 
-    presetSelector.addSectionHeading("General");
-    presetSelector.addItem("Default", 1);
-    presetSelector.addItem("Gentle Separation", 4);
-    presetSelector.addSectionHeading("Isolate");
-    presetSelector.addItem("Extract Tonal", 2);
-    presetSelector.addItem("Extract Noise", 3);
-    presetSelector.addSectionHeading("By material");
-    presetSelector.addItem("Dialogue De-noise", 5);
-    presetSelector.addItem("Ambience Rescue", 6);
-    presetSelector.addItem("Tame Transients", 7);
-    presetSelector.addItem("Transient Punch", 8);
+    // BuiltInPresets::all is in menu order; headings go before the first preset of each group.
+    for (const auto& preset : BuiltInPresets::all)
+    {
+        if (preset.menuId == 1) presetSelector.addSectionHeading("General");
+        if (preset.menuId == 2) presetSelector.addSectionHeading("Isolate");
+        if (preset.menuId == 5) presetSelector.addSectionHeading("By material");
+        presetSelector.addItem(preset.name, preset.menuId);
+    }
 
     userPresetNames_ = UserPresets::scan();
     if (! userPresetNames_.isEmpty())
@@ -466,19 +500,14 @@ void UnravelAudioProcessorEditor::handlePresetMenuSelection()
     // every branch below is a one-shot action, never a "currently selected" state.
     presetSelector.setSelectedId(0, juce::dontSendNotification);
 
-    // loadPreset args: tonalDb, noiseDb, transientDb, separation%, focus, floor%, brightnessDb, name
-    // Extract Tonal / Extract Noise also mute the Transient stream — isolating
-    // a sustained stream means you don't want drum hits / plosives leaking through.
+    if (BuiltInPresets::findByMenuId(id) != nullptr)
+    {
+        loadBuiltInPreset(id);
+        return;
+    }
+
     switch (id)
     {
-        case 1: loadPreset(0.0f,    0.0f,   0.0f, 85.0f,   0.0f, 0.0f,  0.0f, "Default"); return; // neutral, all streams pass — separation matches v1.3.1's new default
-        case 2: loadPreset(0.0f,  -60.0f, -60.0f, 90.0f, -50.0f, 30.0f, 0.0f, "Extract Tonal"); return; // mute noise + transient
-        case 3: loadPreset(-60.0f,  0.0f, -60.0f, 90.0f,  50.0f, 30.0f, 0.0f, "Extract Noise"); return; // mute tonal + transient
-        case 4: loadPreset(0.0f,   -6.0f,   0.0f, 40.0f,   0.0f, 0.0f,  0.0f, "Gentle Separation"); return; // mild de-noise at soft separation — audibly does something; all-unity would be bit-identical to input
-        case 5: loadPreset(0.0f,  -20.0f,  -3.0f, 80.0f, -20.0f, 10.0f, 0.0f, "Dialogue De-noise"); return; // voice intact, room/hiss pulled down, consonants kept
-        case 6: loadPreset(-15.0f,  0.0f,   0.0f, 85.0f,  30.0f, 10.0f, 0.0f, "Ambience Rescue"); return; // drop tonal (music/hum), keep the ambient bed + texture
-        case 7: loadPreset(0.0f,    0.0f, -24.0f, 75.0f,   0.0f, 0.0f,  0.0f, "Tame Transients"); return; // soften clicks/hits, leave the body untouched
-        case 8: loadPreset(0.0f,   -6.0f,  +6.0f, 80.0f,   0.0f, 0.0f,  0.0f, "Transient Punch"); return; // hits forward, bed slightly back
         case savePresetItemId:   showSavePresetDialog();   return;
         case renamePresetItemId: showRenamePresetDialog(); return;
         case deletePresetItemId: showDeletePresetDialog(); return;
@@ -487,15 +516,49 @@ void UnravelAudioProcessorEditor::handlePresetMenuSelection()
     }
 
     if (id >= userPresetIdBase && id < userPresetIdBase + userPresetNames_.size())
+        loadPresetByName(userPresetNames_[id - userPresetIdBase]);
+}
+
+juce::StringArray UnravelAudioProcessorEditor::presetStepOrder() const
+{
+    juce::StringArray names;
+    for (const auto& preset : BuiltInPresets::all)
+        names.add(preset.name);
+    names.addArray(userPresetNames_);
+    return names;
+}
+
+void UnravelAudioProcessorEditor::stepPreset(int delta)
+{
+    // Pick up presets saved or deleted in Finder (or another instance) since the menu was built.
+    refreshPresetMenuItems();
+    const auto names = presetStepOrder();
+    if (names.isEmpty())
+        return;
+
+    // From the current preset; with none (or an edited one), Next starts at the first and
+    // Previous at the last. A user preset with a built-in's name resolves to the built-in.
+    const int current = names.indexOf(presetLabel.getText());
+    const int count = names.size();
+    const int next = current < 0 ? (delta > 0 ? 0 : count - 1)
+                                 : ((current + delta) % count + count) % count;
+    loadPresetByName(names[next]);
+}
+
+void UnravelAudioProcessorEditor::loadPresetByName(const juce::String& name)
+{
+    if (const auto* builtIn = BuiltInPresets::findByName(name))
     {
-        const auto name = userPresetNames_[id - userPresetIdBase];
-        auto result = UserPresets::load(name, audioProcessor);
-        if (result.wasOk())
-            capturePresetSnapshot(name);
-        else
-            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
-                "Load Preset Failed", result.getErrorMessage(), "OK", this);
+        loadBuiltInPreset(builtIn->menuId);
+        return;
     }
+
+    auto result = UserPresets::load(name, audioProcessor);
+    if (result.wasOk())
+        capturePresetSnapshot(name);
+    else
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+            "Load Preset Failed", result.getErrorMessage(), "OK", this);
 }
 
 void UnravelAudioProcessorEditor::showSavePresetDialog()
@@ -719,66 +782,42 @@ void UnravelAudioProcessorEditor::updatePresetDirtyState()
 
 void UnravelAudioProcessorEditor::valueTreeRedirected(juce::ValueTree&)
 {
-    syncPresetLabelToCurrentState();
-}
-
-void UnravelAudioProcessorEditor::loadPreset(float tonalDb, float noiseDb, float transientDb,
-                                              float separation, float focus,
-                                              float floor, float brightness,
-                                              const juce::String& presetName)
-{
-    auto& apvts = audioProcessor.getAPVTS();
-
-    // Programmatic writes are wrapped in begin/endChangeGesture so hosts in
-    // automation-write/touch mode record the change instead of ignoring it
-    // (REVIEW-QA QA-L3), and so each set is a proper undo transaction.
-    auto setParam = [&apvts](const juce::String& id, float plainValue)
+    // replaceState() fires this on whatever thread called it, and some hosts restore state off
+    // the message thread; components are only touched on the message thread.
+    const auto refresh = [](UnravelAudioProcessorEditor& ed)
     {
-        if (auto* p = apvts.getParameter(id))
-        {
-            p->beginChangeGesture();
-            p->setValueNotifyingHost(p->convertTo0to1(plainValue));
-            p->endChangeGesture();
-        }
+        ed.syncPresetLabelToCurrentState();
+        // A session reload also restores the A/B slots (N8); show the active one.
+        ed.abButton.setButtonText(ed.audioProcessor.isSlotB() ? "B" : "A");
     };
 
-    // Tonal/Noise gains via the XY pad (keeps the thumb in sync)
-    const float tonalNorm = (tonalDb + 60.0f) / 72.0f;
-    const float noiseNorm = (noiseDb + 60.0f) / 72.0f;
-    xyPad->setPosition(tonalNorm, 1.0f - noiseNorm);
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        refresh(*this);
+        return;
+    }
 
-    // Transient gain (set directly — its own slider, not on the pad)
-    setParam(ParameterIDs::transientGain, transientDb);
+    // Copy the member made on the message thread: building a SafePointer here, on a host thread,
+    // could race the lazy creation of the editor's weak-reference master.
+    auto safeThis = selfRef_;
+    juce::MessageManager::callAsync([safeThis, refresh]
+    {
+        if (safeThis != nullptr)
+            refresh(*safeThis);
+    });
+}
 
-    // Separation / focus / floor / brightness
-    setParam(ParameterIDs::separation, separation);
-    setParam(ParameterIDs::focus, focus);
-    setParam(ParameterIDs::spectralFloor, floor);
-    setParam(ParameterIDs::brightness, brightness);
+void UnravelAudioProcessorEditor::loadBuiltInPreset(int menuId)
+{
+    const auto* preset = BuiltInPresets::findByMenuId(menuId);
+    if (preset == nullptr)
+        return;
 
-    // A preset defines the whole sound: reset the wet/dry mix and clear all
-    // per-stream solo/mute and bypass so the preset plays as intended rather
-    // than inheriting stale state.
-    setParam(ParameterIDs::mix,           100.0f);
-    setParam(ParameterIDs::soloTonal,     0.0f);
-    setParam(ParameterIDs::soloNoise,     0.0f);
-    setParam(ParameterIDs::soloTransient, 0.0f);
-    setParam(ParameterIDs::muteTonal,     0.0f);
-    setParam(ParameterIDs::muteNoise,     0.0f);
-    setParam(ParameterIDs::muteTransient, 0.0f);
-    setParam(ParameterIDs::bypass,        0.0f);
-
-    // Request the audio thread to snap smoothers and reset the brightness IIR
-    // history on the next processBlock, so playback continuing across this
-    // preset switch starts from the new state instead of ramping into it
-    // over 20 ms (audible swoosh on brightness, click on gains at large
-    // jumps). The request is picked up within a single audio block, well
-    // under the 20 ms ramp it suppresses. See REVIEW-AUDIO.md C7.
-    audioProcessor.requestParameterStateSnap();
-
-    // Stamp the preset identity so the label beside the menu shows it, and so a saved host
-    // session remembers which preset is active (see capturePresetSnapshot()).
-    capturePresetSnapshot(presetName);
+    // The processor sets every parameter as one undo step (gesture-wrapped, so automation
+    // write/touch records it), snaps the smoothers and stamps "presetName". The XY pad follows
+    // the tonal/noise parameters on its own.
+    audioProcessor.applyPreset(BuiltInPresets::values(*preset), preset->name);
+    capturePresetSnapshot(preset->name);
 }
 
 void UnravelAudioProcessorEditor::paint(juce::Graphics& g)
@@ -817,7 +856,7 @@ void UnravelAudioProcessorEditor::drawSectionDividers(juce::Graphics& g)
     g.drawHorizontalLine(headerHeight + currentSpectrumHeight(), 0, static_cast<float>(bounds.getWidth()));
 
     // Line above knobs (below XY pad)
-    int knobTop = bounds.getHeight() - soloMuteHeight - knobAreaHeight;
+    int knobTop = bounds.getHeight() - soloMuteHeight - currentKnobAreaHeight();
     g.drawHorizontalLine(knobTop, 0, static_cast<float>(bounds.getWidth()));
 
     // Line above solo/mute bar
@@ -854,7 +893,12 @@ void UnravelAudioProcessorEditor::resized()
     auto presetArea = header.reduced(20, 4);
     if (presetArea.getWidth() > 240)
         presetArea = presetArea.withSizeKeepingCentre(240, presetArea.getHeight());
-    presetSelector.setBounds(presetArea.removeFromTop(24));
+    {
+        auto presetRow = presetArea.removeFromTop(24);
+        presetPrevButton.setBounds(presetRow.removeFromLeft(24));
+        presetNextButton.setBounds(presetRow.removeFromRight(24));
+        presetSelector.setBounds(presetRow.reduced(2, 0));
+    }
     presetLabel.setBounds(presetArea);
 
     // === SPECTRUM DISPLAY === (grows with the window — see currentSpectrumHeight)
@@ -897,7 +941,7 @@ void UnravelAudioProcessorEditor::resized()
     layoutGroup(footerBar, transientFooterLabel,  soloTransientButton, muteTransientButton);
 
     // === KNOB AREA === (five knobs: SEPARATION / FOCUS / FLOOR / BRIGHT / MIX)
-    auto knobArea = bounds.removeFromBottom(knobAreaHeight).reduced(padding, 4);
+    auto knobArea = bounds.removeFromBottom(currentKnobAreaHeight()).reduced(padding, 4);
     const int knobWidth = knobArea.getWidth() / 5;
 
     const auto layoutKnob = [&knobArea, knobWidth](juce::Label& label, juce::Slider& knob,
@@ -950,14 +994,18 @@ bool UnravelAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
     // Return true even when there is nothing to undo/redo: the plugin owns
     // the chord while its editor is focused — forwarding it would trigger the
     // HOST's undo, which is far more destructive than a no-op.
+    // After either, check at once (not at the next timer tick) whether the values still match the
+    // loaded preset, and clear its name if not. Never re-stamps a name.
     if (key == juce::KeyPress('z', noShift, 0))
     {
         audioProcessor.getUndoManager().undo();
+        updatePresetDirtyState();
         return true;
     }
     if (key == juce::KeyPress('z', withShift, 0))
     {
         audioProcessor.getUndoManager().redo();
+        updatePresetDirtyState();
         return true;
     }
 

@@ -128,14 +128,17 @@ juce::Result UserPresets::load (const juce::String& name, UnravelAudioProcessor&
     if (! tree.isValid())
         return juce::Result::fail ("\"" + file.getFullPathName() + "\" is not valid preset data.");
 
-    apvts.replaceState (tree);
+    // 1.7.0: apply the file's parameter values one by one (as a single undo step, N4) instead
+    // of apvts.replaceState(), which wiped the undo history and also carried the saved window
+    // size and any stray properties into the live state. A parameter the file lacks (a preset
+    // saved before that parameter existed) goes to its default. applyPreset() also requests
+    // the smoother snap and stamps "presetName".
+    juce::NamedValueSet values;
+    for (const auto& child : tree)
+        if (child.hasType ("PARAM") && child.hasProperty ("id") && child.hasProperty ("value"))
+            values.set (child.getProperty ("id").toString(), child.getProperty ("value"));
 
-    // Snap smoothers + brightness IIR to the freshly-loaded values on the next processBlock
-    // (avoids the swoosh/click A29-C7 fixed for setStateInformation()/built-in presets --
-    // see PluginProcessor.cpp).
-    processor.requestParameterStateSnap();
-
-    apvts.state.setProperty ("presetName", name, nullptr);
+    processor.applyPreset (values, name);
     return juce::Result::ok();
 }
 

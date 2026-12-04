@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-04
+
+Re-release for the ZQ SFX Hub (release audit of 2026-11-18).
+
+### Added
+- The House About box: click the ZQ SFX mark for version, the plugin's delay (2048 samples),
+  credits, licence and links, in one card over the window.
+- Update notice: at most once a day the plugin checks whether a newer Unravel exists and marks
+  the logo with "!" if so. It never downloads or installs anything.
+- Type a value into any knob or the Transient fader (right-click, or Return on a focused one).
+- Previous / next preset buttons either side of the preset menu.
+- The window can now grow to 1600 x 1200 (was 750 x 900).
+- The A/B slots, and which one is active, are saved with the session.
+- The Standalone app asks macOS for microphone access, so live input works.
+- Licence texts for the bundled fonts and knob art (`licenses/`), shipped in every download.
+- A "Known limitations" section in the README, with measured figures.
+
+### Changed
+- Loading a preset (built-in or your own) is one undo step; before, a user preset load also
+  cleared the undo history.
+- The spectrum and meters rest while hidden or after 2 seconds of silence and show the dim
+  ZQ SFX mark; the meters fall at 20 dB per second.
+- Shared ZQ SFX interface module moved from v0.5.0 to v0.7.3.
+- Focus shows its number near the centre too ("Tonal 5", "Noise 8"; only 0 reads "Neutral"),
+  and every knob's readout can be typed back in: "Tonal 40", "-inf", "OFF" and "-6 dB" all work.
+- Tooltips appear after 500 ms, as in every ZQ SFX product (was 300 ms).
+- A preset load changes only the controls it needs to, so automation in touch or write mode
+  records only those.
+
+### Fixed
+- After the host stops, relocates or resets the plugin, no old audio comes out (the plugin
+  never cleared its buffers on a host reset).
+- The macOS download keeps the "executable" mark on all three programs; in v1.6.0 the app could
+  not start and some hosts could not load the plugin. The release build now checks the zip.
+- The user guide no longer lists Pro Tools among the hosts.
+
 ## [1.6.0] - 2026-10-02
 
 - Every knob and the Transient fader now takes keyboard focus with a visible ring. Arrow keys

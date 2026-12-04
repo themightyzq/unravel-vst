@@ -10,9 +10,19 @@
  * a limiter LED.
  *
  * Fed from the editor's 30 Hz timer via setLevels() with linear levels
- * (~0..1 vs full scale); the component applies its own ballistics (instant
- * rise, exponential fall) and a decaying peak-hold on the output bar. Purely
- * message-thread; the audio thread only publishes relaxed atomics upstream.
+ * (~0..1 vs full scale); the component applies its own ballistics: instant rise, a fall of
+ * zqsfx::ui::PeakMeter::houseFallDbPerSecond (20 dB/s, the House value) measured in real time
+ * so a slow or uneven timer doesn't change it, and a slower-falling peak-hold tick on the
+ * output bar. Purely message-thread; the audio thread only publishes relaxed atomics upstream.
+ *
+ * Resting (House "resting displays"): while hidden, or after 2 s of silent input (the
+ * processor's ActivityFlag), the rail stops repainting and draws empty wells, the way a
+ * zqsfx::ui::PeakMeter rests (too thin for the mark).
+ *
+ * Call (2026-11-19): kept as Unravel's own component rather than four zqsfx::ui::PeakMeters:
+ * the three stream bars carry the stream colours (their meaning) and the rail shares one
+ * limiter LED and caption row; a PeakMeter draws one gradient well. The fall rate and the
+ * resting behaviour are the House's.
  *
  * ZQ SFX house-UI migration: each bar is now a hard-edged "well" in
  * colour::lcdScreenDark with a colour::lcdBorder rim (mirrors zqsfx::ui::PeakMeter's
@@ -26,7 +36,9 @@ class MeterRail : public juce::Component,
                   public juce::SettableTooltipClient
 {
 public:
-    MeterRail()
+    // activity: the processor's ActivityFlag (outlives the rail); nullptr = rest only while hidden.
+    explicit MeterRail(zqsfx::ui::ActivityFlag* activity)
+        : rest(*this, activity, [this](bool) { repaint(); })
     {
         setAccessible(true);
         setTitle("Level meters");
@@ -37,11 +49,21 @@ public:
         setInterceptsMouseClicks(true, false);   // hover for the tooltip only
     }
 
+    bool isResting() const noexcept { return rest.isResting(); }
+    // Re-decide now instead of at the next 4 Hz tick (the editor test has no message loop).
+    void checkRestingNow() { rest.poll(); }
+
     void setLevels(float tonal, float noise, float transient,
                    float outRms, float outPeak, bool limiterHit)
     {
-        // Instant rise, ~300 ms fall at a 30 Hz feed.
-        constexpr float fall = 0.82f;
+        // Real elapsed time since the last feed, capped so a long stall can't jump the bars.
+        const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        const float dt = lastFeed_ > 0.0 ? (float) juce::jlimit(0.0, 0.25, now - lastFeed_) : 0.0f;
+        lastFeed_ = now;
+
+        // Instant rise; fall at the House rate in dB per second (a linear factor per feed).
+        const float fall = std::pow(10.0f, -zqsfx::ui::PeakMeter::houseFallDbPerSecond * dt / 20.0f);
+        const float peakFall = std::pow(10.0f, -kPeakHoldFallDbPerSecond * dt / 20.0f);
         auto ballistic = [](float current, float incoming, float fallCoeff)
         {
             return incoming > current ? incoming : current * fallCoeff;
@@ -52,14 +74,18 @@ public:
         transient_ = ballistic(transient_, transient, fall);
         out_       = ballistic(out_,       outRms,    fall);
 
-        peakHold_ = juce::jmax(outPeak, peakHold_ * 0.96f);
+        peakHold_ = juce::jmax(outPeak, peakHold_ * peakFall);
         if (limiterHit)
             limiterGlow_ = 1.0f;
         else
-            limiterGlow_ *= 0.90f;
+            limiterGlow_ *= std::pow(0.04f, dt);   // about 1/3 s to fade, as before at 30 Hz
 
-        repaint();
+        if (! rest.isResting())
+            repaint();
     }
+
+    // The peak-hold tick falls more slowly than the bars, so a peak stays readable.
+    static constexpr float kPeakHoldFallDbPerSecond = 10.0f;
 
     void paint(juce::Graphics& g) override
     {
@@ -69,7 +95,8 @@ public:
         // Limiter LED strip at the top (near-invisible until it fires). Hard rect —
         // no rounded corners.
         auto led = bounds.withHeight(5.0f);
-        g.setColour(Theme::muteOn.withAlpha(0.06f + 0.94f * limiterGlow_));
+        const float glow = rest.isResting() ? 0.0f : limiterGlow_;
+        g.setColour(Theme::muteOn.withAlpha(0.06f + 0.94f * glow));
         g.fillRect(led);
 
         auto barArea = bounds.withTrimmedTop(8.0f).withTrimmedBottom(12.0f);
@@ -99,7 +126,8 @@ public:
             g.drawRect(track, 1.0f);
 
             const auto inner = track.reduced(1.0f);
-            const float h = proportionForLevel(bar.level) * inner.getHeight();
+            // Resting: empty wells (no fill, no peak tick, no LED glow).
+            const float h = rest.isResting() ? 0.0f : proportionForLevel(bar.level) * inner.getHeight();
             if (h > 0.5f)
             {
                 const auto fillRect = inner.withTop(inner.getBottom() - h);
@@ -148,7 +176,7 @@ public:
         }
 
         // Output peak-hold tick on the last bar.
-        const float peakProp = proportionForLevel(peakHold_);
+        const float peakProp = rest.isResting() ? 0.0f : proportionForLevel(peakHold_);
         if (peakProp > 0.001f)
         {
             const float tickY = barArea.getBottom() - peakProp * barArea.getHeight();
@@ -182,6 +210,10 @@ private:
 
     float tonal_ = 0.0f, noise_ = 0.0f, transient_ = 0.0f, out_ = 0.0f;
     float peakHold_ = 0.0f, limiterGlow_ = 0.0f;
+    double lastFeed_ = 0.0;
+
+    // Last member: its callback repaints the rail, and it is destroyed first.
+    zqsfx::ui::RestClock rest;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MeterRail)
 };

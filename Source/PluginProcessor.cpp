@@ -23,6 +23,16 @@ UnravelAudioProcessor::~UnravelAudioProcessor()
 juce::AudioProcessorValueTreeState::ParameterLayout UnravelAudioProcessor::createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
+
+    // The gain readouts show "-inf" at the bottom of the range; read it (and "-inf dB") back as
+    // -60 so typing a readout gives the same value. Anything else is a number with optional "dB".
+    const auto gainFromText = [](const juce::String& text)
+    {
+        const auto t = text.trim();
+        if (t.startsWithIgnoreCase("-inf"))
+            return -60.0f;
+        return t.getFloatValue();
+    };
     
     // Bypass parameter
     params.push_back(std::make_unique<juce::AudioParameterBool>(
@@ -76,7 +86,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout UnravelAudioProcessor::creat
         [](float value, int) { 
             if (value <= -60.0f) return juce::String("-inf");
             return juce::String(value, 1) + " dB"; 
-        }
+        },
+        gainFromText
     ));
     
     // Noise Gain: -60 to +12 dB, fader taper (see Tonal Gain)
@@ -90,7 +101,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout UnravelAudioProcessor::creat
         [](float value, int) {
             if (value <= -60.0f) return juce::String("-inf");
             return juce::String(value, 1) + " dB";
-        }
+        },
+        gainFromText
     ));
 
     // Transient Gain: -60 to +12 dB, fader taper (see Tonal Gain)
@@ -104,7 +116,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout UnravelAudioProcessor::creat
         [](float value, int) {
             if (value <= -60.0f) return juce::String("-inf");
             return juce::String(value, 1) + " dB";
-        }
+        },
+        gainFromText
     ));
 
     // Separation Amount: 0-100% (how aggressively to separate)
@@ -130,10 +143,21 @@ juce::AudioProcessorValueTreeState::ParameterLayout UnravelAudioProcessor::creat
         0.0f, // Default: neutral
         "",
         juce::AudioProcessorParameter::genericParameter,
+        // 1.7.0: every value shows its number ("Tonal 5", not "Neutral", from -10 to +10), and
+        // the text reads back, so typing a readout into the knob gives the same value.
         [](float value, int) {
-            if (value < -10.0f) return "Tonal " + juce::String(static_cast<int>(-value));
-            if (value > 10.0f) return "Noise " + juce::String(static_cast<int>(value));
+            const int v = juce::roundToInt(value);
+            if (v < 0) return "Tonal " + juce::String(-v);
+            if (v > 0) return "Noise " + juce::String(v);
             return juce::String("Neutral");
+        },
+        [](const juce::String& text) {
+            const auto t = text.trim();
+            const float n = std::abs(t.retainCharacters("0123456789.").getFloatValue());
+            if (t.startsWithIgnoreCase("tonal")) return -n;
+            if (t.startsWithIgnoreCase("noise")) return n;
+            if (t.startsWithIgnoreCase("neutral")) return 0.0f;
+            return t.getFloatValue();   // a plain number, e.g. "-40"
         }
     ));
 
@@ -148,6 +172,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout UnravelAudioProcessor::creat
         [](float value, int) {
             if (value <= 0.0f) return juce::String("OFF");
             return juce::String(static_cast<int>(value)) + "%";
+        },
+        [](const juce::String& text) {
+            return text.trim().equalsIgnoreCase("off") ? 0.0f : text.getFloatValue();
         }
     ));
 
@@ -365,6 +392,38 @@ void UnravelAudioProcessor::releaseResources()
     channelProcessors.clear();
 }
 
+void UnravelAudioProcessor::reset()
+{
+    // Any thread (VST3 calls this from setProcessing(false), AU from its Reset). Clearing here
+    // would race a processBlock still running on another thread, so the audio thread does it.
+    resetRequested_.store(true, std::memory_order_release);
+}
+
+void UnravelAudioProcessor::applyPendingResetOnAudioThread() noexcept
+{
+    // Audio thread. Every reset() below only fills pre-allocated storage (checked 2026-11-19:
+    // STFTProcessor, MagPhaseFrame, MaskEstimator, LowFreqPartialTracker, the delay line), and
+    // the STFT output ring is re-primed with its 2048 zeros, so the reported delay is unchanged.
+    for (auto& processor : channelProcessors)
+        if (processor)
+        {
+            processor->reset();
+            // HPSSProcessor::reset() seeds its gains at unity; start from the real ones instead
+            // so the first block after a reset doesn't ramp in over 20 ms.
+            processor->snapGainSmoothers(currentTonalGain, currentNoisyGain, currentTransientGain);
+        }
+
+    for (auto& filter : brightnessFilters_)
+        filter.reset();   // order-2 coefficients only (see prepareToPlay): no allocation
+    if (brightnessParam_ != nullptr)
+        brightnessGainSmoother_.setCurrentAndTargetValue(brightnessParam_->load());
+    if (mixParam_ != nullptr)
+        mixSmoother_.setCurrentAndTargetValue(juce::jlimit(0.0f, 1.0f, mixParam_->load() / 100.0f));
+
+    // The display's last frame described audio that no longer exists.
+    publishSpectrumSnapshot(true);
+}
+
 bool UnravelAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     // Input must match output; we support mono and stereo. The per-channel HPSS
@@ -532,6 +591,10 @@ void UnravelAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     // until re-prepare. Replacing with 0 bounds the damage to the one sample.
     scrubNonFinite(buffer, totalNumInputChannels, numSamples);
 
+    // Resting displays: note the INPUT peak (the spectrum shows the input's analysis, so it
+    // stays awake even when every stream is muted). Lock-free counter, no allocation.
+    activity.noteBlock(buffer);
+
     // Handle bypass with HPSS processor built-in bypass
     const bool isBypassed = apvts.getRawParameterValue(ParameterIDs::bypass)->load() > 0.5f;
     
@@ -544,6 +607,11 @@ void UnravelAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     
     // Update parameters once per block - this gets the current target values
     updateParameters();
+
+    // A host reset() since the last block: clear all history now, before this block's audio
+    // goes in (uses the gains updateParameters just resolved).
+    if (resetRequested_.exchange(false, std::memory_order_acq_rel))
+        applyPendingResetOnAudioThread();
 
     // Pick up any pending message-thread snap request now that the smoother
     // targets reflect the freshly-loaded APVTS values. acquire-exchange
@@ -726,6 +794,12 @@ void UnravelAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buff
     // Same non-finite scrub as processBlock: a NaN entering the delay line
     // here would replay on un-bypass and latch downstream state (QA-C1).
     scrubNonFinite(buffer, totalNumInputChannels, numSamples);
+    activity.noteBlock(buffer);   // input peak, as in processBlock
+
+    // A host reset() while bypassed still clears the history, so leaving bypass later lets no
+    // pre-reset audio out of the delay line or the STFT rings.
+    if (resetRequested_.exchange(false, std::memory_order_acq_rel))
+        applyPendingResetOnAudioThread();
 
     // Route through HPSS's bypass delay so output stays PDC-aligned with
     // setLatencySamples (JUCE's default zeros output and breaks parallel routes).
@@ -798,15 +872,93 @@ void UnravelAudioProcessor::toggleAB()
     // so the first toggle is audibly a no-op (standard A/B semantics).
     jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
 
+    uint32_t generationAtStart;
+    {
+        const juce::ScopedLock sl(abLock_);
+        generationAtStart = stateGeneration_;
+    }
+
     auto current = apvts.copyState().createCopy();
-    (currentSlotIsB_ ? slotB_ : slotA_) = current;
-    currentSlotIsB_ = ! currentSlotIsB_;
+    stripABSlots(current);
+    juce::ValueTree next;
+    {
+        // Only the slot bookkeeping is under the lock: replaceState below calls into the host
+        // (parameter notifications), and a host thread may be waiting in getStateInformation.
+        const juce::ScopedLock sl(abLock_);
+        if (stateGeneration_ != generationAtStart)
+            return;   // a session restore landed while we copied the state: it wins
+        const bool wasB = currentSlotIsB_.load(std::memory_order_relaxed);
+        (wasB ? slotB_ : slotA_) = current;
+        currentSlotIsB_.store(! wasB, std::memory_order_relaxed);
 
-    auto& target = currentSlotIsB_ ? slotB_ : slotA_;
-    if (! target.isValid())
-        target = current.createCopy();
+        auto& target = wasB ? slotA_ : slotB_;
+        if (! target.isValid())
+            target = current.createCopy();
+        next = target.createCopy();
+        next.setProperty(kActiveSlotProp, wasB ? "A" : "B", nullptr);
+    }
 
-    apvts.replaceState(target.createCopy());
+    // A session restore that ran since the bookkeeping above has already installed its own state
+    // and slots; installing `next` now would overwrite the restored sound.
+    {
+        const juce::ScopedLock sl(abLock_);
+        if (stateGeneration_ != generationAtStart)
+            return;
+    }
+
+    apvts.replaceState(next);
+    requestParameterStateSnap();
+}
+
+void UnravelAudioProcessor::stripABSlots(juce::ValueTree& tree)
+{
+    for (int i = tree.getNumChildren(); --i >= 0;)
+        if (tree.getChild(i).hasType(kABSlotsType))
+            tree.removeChild(i, nullptr);
+}
+
+void UnravelAudioProcessor::applyPreset(const juce::NamedValueSet& plainValues,
+                                        const juce::String& presetName)
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+
+    // Parameter writes reach the undoable ValueTree only when APVTS flushes them (its timer, or
+    // copyState()). Flush first so edits made before the load stay in their own transaction,
+    // open one transaction for the whole preset, flush the preset's values into it, then open a
+    // fresh one so the next edit is a separate step: one Cmd-Z undoes the whole preset (N4).
+    apvts.copyState();
+    undoManager_.beginNewTransaction("Load preset " + presetName);
+
+    for (auto* p : getParameters())
+    {
+        auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(p);
+        if (ranged == nullptr)
+            continue;
+
+        const auto* given = plainValues.getVarPointer(ranged->getParameterID());
+        const float normalised = given != nullptr
+            ? ranged->convertTo0to1(static_cast<float>(*given))
+            : ranged->getDefaultValue();
+
+        // Unchanged parameters are left alone, so a host in automation touch/write mode records
+        // only the lanes the preset moves (not bypass and every other lane on every load).
+        if (std::abs(ranged->getValue() - normalised) < 1.0e-6f)
+            continue;
+
+        // Gesture-wrapped so hosts in automation write/touch mode record the change.
+        ranged->beginChangeGesture();
+        ranged->setValueNotifyingHost(normalised);
+        ranged->endChangeGesture();
+    }
+
+    // The name is not an undo step: after Cmd-Z the editor's dirty check sees the values no longer
+    // match the preset and clears it. (Making the name undoable let a redo bring it back onto
+    // edited values, the H7 defect the label must not reintroduce.)
+    apvts.state.setProperty("presetName", presetName, nullptr);
+    apvts.copyState();
+    undoManager_.beginNewTransaction();
+
+    // Snap smoothers and the brightness IIR on the next block (no 20 ms swoosh into the preset).
     requestParameterStateSnap();
 }
 
@@ -842,6 +994,18 @@ void UnravelAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         state.setProperty ("editorHeight", h, nullptr);
     }
 
+    // A/B slots ride along in the saved copy only (N8): <ABSlots active="A|B"><A .../><B .../>.
+    stripABSlots (state);   // a 1.6.0 round trip can have left one in the live state
+    {
+        const juce::ScopedLock sl (abLock_);
+        juce::ValueTree ab (kABSlotsType);
+        // The active slot as recorded in this very copy of the live state (see kActiveSlotProp).
+        ab.setProperty ("active", state.getProperty (kActiveSlotProp, "A"), nullptr);
+        if (slotA_.isValid()) { juce::ValueTree a ("A"); a.appendChild (slotA_.createCopy(), nullptr); ab.appendChild (a, nullptr); }
+        if (slotB_.isValid()) { juce::ValueTree b ("B"); b.appendChild (slotB_.createCopy(), nullptr); ab.appendChild (b, nullptr); }
+        state.appendChild (ab, nullptr);
+    }
+
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
     copyXmlToBinary (*xml, destData);
 }
@@ -850,9 +1014,44 @@ void UnravelAudioProcessor::setStateInformation (const void* data, int sizeInByt
 {
     std::unique_ptr<juce::XmlElement> xmlState (getXmlFromBinary (data, sizeInBytes));
 
-    if (xmlState.get() != nullptr)
-        if (xmlState->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xmlState));
+    if (xmlState.get() != nullptr && xmlState->hasTagName (apvts.state.getType()))
+    {
+        auto tree = juce::ValueTree::fromXml (*xmlState);
+
+        // Take the A/B slots out before the tree becomes the live state (sessions from 1.6.0
+        // and earlier have none: both slots start empty, slot A active, as before).
+        // The LAST ABSlots is the one this save wrote (getStateInformation appends it after
+        // everything else); any earlier one is left over from a 1.6.0 round trip.
+        juce::ValueTree ab;
+        for (const auto& child : tree)
+            if (child.hasType (kABSlotsType))
+                ab = child;
+        stripABSlots (tree);
+
+        const auto slotFrom = [&] (const char* name)
+        {
+            auto holder = ab.getChildWithName (name);
+            auto slot = holder.isValid() ? holder.getChild (0) : juce::ValueTree();
+            // Only a slot of the right type is a slot; anything else is dropped.
+            if (! slot.hasType (apvts.state.getType()))
+                return juce::ValueTree();
+            auto copy = slot.createCopy();
+            stripABSlots (copy);
+            return copy;
+        };
+
+        {
+            const juce::ScopedLock sl (abLock_);
+            slotA_ = slotFrom ("A");
+            slotB_ = slotFrom ("B");
+            const bool activeB = ab.isValid() && ab.getProperty ("active").toString() == "B";
+            currentSlotIsB_.store (activeB, std::memory_order_relaxed);
+            ++stateGeneration_;
+            tree.setProperty (kActiveSlotProp, activeB ? "B" : "A", nullptr);
+        }
+
+        apvts.replaceState (tree);
+    }
 
     // Snap smoothers + brightness IIR to the loaded state on next processBlock
     // (avoids swoosh/click when transport is rolling at restore).
